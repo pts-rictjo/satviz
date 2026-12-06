@@ -1,28 +1,70 @@
-import express from "express";
-import cors from "cors";
-import multer from "multer";
-import path from "node:path";
-import fs from "node:fs";
-const app=express();const port=Number(process.env.PORT??4174);
-const dataDir=path.resolve(process.env.SATELLITIC_DATA_DIR??"./simulations");
-fs.mkdirSync(dataDir,{recursive:true});
-app.use(cors());app.use(express.json());
-const upload=multer({dest:path.join(dataDir,".uploads"),limits:{fileSize:2*1024*1024*1024}});
-app.get("/api/health",(_req,res)=>res.json({ok:true,service:"satellitic-visualizer",dataDir}));
-app.get("/api/simulations",(_req,res)=>{const files=fs.readdirSync(dataDir).filter(f=>f.endsWith(".trj"));res.json(files.map(f=>({name:f,meta:f.replace(/\.trj$/,".meta.json"),ledger:f.replace(/\.trj$/,".ledger.json")})));});
-app.get("/api/files/:name",(req,res)=>{
- const name=path.basename(req.params.name);
- if(name!==req.params.name)return res.status(400).json({error:"Invalid filename"});
- const full=path.join(dataDir,name);
- if(!fs.existsSync(full)||!fs.statSync(full).isFile())return res.status(404).json({error:"File not found"});
- res.sendFile(full);
+import express from 'express';
+import multer from 'multer';
+import path from 'node:path';
+import fs from 'node:fs';
+
+const app = express();
+const port = Number(process.env.PORT ?? 4174);
+// Loopback-only by default: this API has no authentication. Opt in to LAN exposure explicitly.
+const host = process.env.HOST ?? '127.0.0.1';
+const dataDir = path.resolve(process.env.SATELLITIC_DATA_DIR ?? './simulations');
+fs.mkdirSync(dataDir, { recursive: true });
+app.use(express.json());
+
+const uploadDir = path.join(dataDir, '.uploads');
+fs.mkdirSync(uploadDir, { recursive: true });
+const upload = multer({ dest: uploadDir, limits: { fileSize: 2 * 1024 * 1024 * 1024 } });
+
+app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'satellitic-visualizer', dataDir }));
+app.get('/api/simulations', (_req, res) => {
+  const files = fs.readdirSync(dataDir).filter((file) => file.endsWith('.trj'));
+  res.json(files.map((name) => ({
+    name,
+    meta: name.replace(/\.trj$/, '.meta.json'),
+    ledger: name.replace(/\.trj$/, '.ledger.json'),
+  })));
 });
-app.post("/api/upload",upload.fields([{name:"trajectory",maxCount:1},{name:"metadata",maxCount:1},{name:"ledger",maxCount:1}]),(req,res)=>{
- const f=req.files as Record<string,Express.Multer.File[]>|undefined;
- if(!f?.trajectory?.[0]||!f.metadata?.[0]||!f.ledger?.[0])return res.status(400).json({error:"Alla tre filer krävs."});
- const base=path.basename(f.trajectory[0].originalname).replace(/\.trj$/i,"");
- const pairs=[["trajectory",`${base}.trj`],["metadata",`${base}.meta.json`],["ledger",`${base}.ledger.json`]] as const;
- for(const [key,name] of pairs){const file=f[key][0];fs.renameSync(file.path,path.join(dataDir,name));}
- res.json({ok:true,name:base});
+app.get('/api/files/:name', (req, res) => {
+  const name = path.basename(req.params.name);
+  if (name !== req.params.name) return res.status(400).json({ error: 'Invalid filename' });
+  const fullPath = path.join(dataDir, name);
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) return res.status(404).json({ error: 'File not found' });
+  res.sendFile(fullPath);
 });
-app.listen(port,"0.0.0.0",()=>console.log(`Satellitic Visualizer API listening on http://0.0.0.0:${port}`));
+app.post('/api/upload', upload.fields([
+  { name: 'trajectory', maxCount: 1 },
+  { name: 'metadata', maxCount: 1 },
+  { name: 'ledger', maxCount: 1 },
+]), (req, res) => {
+  const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+  if (!files?.trajectory?.[0] || !files.metadata?.[0] || !files.ledger?.[0]) {
+    for (const file of Object.values(files ?? {}).flat()) fs.rmSync(file.path, { force: true });
+    return res.status(400).json({ error: 'Alla tre filer krävs.' });
+  }
+  const base = path.basename(files.trajectory[0].originalname).replace(/\.trj$/i, '');
+  if (!base || base === '.' || base === '..') {
+    for (const file of Object.values(files).flat()) fs.rmSync(file.path, { force: true });
+    return res.status(400).json({ error: 'Invalid trajectory filename.' });
+  }
+  const pairs = [
+    ['trajectory', `${base}.trj`],
+    ['metadata', `${base}.meta.json`],
+    ['ledger', `${base}.ledger.json`],
+  ] as const;
+  const destinations = pairs.map(([, name]) => path.join(dataDir, name));
+  if (destinations.some((destination) => fs.existsSync(destination))) {
+    for (const file of Object.values(files).flat()) fs.rmSync(file.path, { force: true });
+    return res.status(409).json({ error: 'A simulation with this name already exists; refusing to overwrite it.' });
+  }
+  try {
+    for (const [key, name] of pairs) fs.renameSync(files[key][0].path, path.join(dataDir, name));
+    return res.json({ ok: true, name: base });
+  } catch (error) {
+    for (const destination of destinations) {
+      if (fs.existsSync(destination)) fs.rmSync(destination, { force: true });
+    }
+    return res.status(500).json({ error: error instanceof Error ? error.message : 'Upload failed.' });
+  }
+});
+
+app.listen(port, host, () => console.log(`Satellitic Visualizer API listening on http://${host}:${port}`));
