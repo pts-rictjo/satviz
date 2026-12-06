@@ -34,13 +34,97 @@ type SceneApi = {
   parents: Map<number, number>;
   children: Map<number, number[]>;
   fit: boolean;
+  positionsReady: boolean;
   homePosition: THREE.Vector3 | null;
+  homeTarget: THREE.Vector3 | null;
   cameraGoal: THREE.Vector3 | null;
   targetGoal: THREE.Vector3 | null;
 };
 
+// Logarithmic display mapping: preserves direction and maps 1 AU to 1 AU.
+// This is a visual projection only; trajectory data and orbital physics stay untouched.
+const AU_METRES = 149_597_870_700;
+function logDistanceVector(
+  x: number, y: number, z: number, auInPositionUnits: number, target = new THREE.Vector3(),
+): THREE.Vector3 {
+  const radius = Math.hypot(x, y, z);
+  if (!Number.isFinite(radius) || radius === 0) return target.set(x, y, z);
+  const mappedRadius = auInPositionUnits * Math.log1p(radius / auInPositionUnits) / Math.LN2;
+  const factor = mappedRadius / radius;
+  return target.set(x * factor, y * factor, z * factor);
+}
+
+function astronomicalUnitInPositionUnits(unit?: string): number {
+  const normalized = (unit ?? '').trim().toLowerCase().replaceAll(' ', '');
+  if (normalized === 'au' || normalized === 'ua') return 1;
+  if (normalized === 'km' || normalized === 'kilometer' || normalized === 'kilometers' || normalized === 'kilometre' || normalized === 'kilometres') return AU_METRES / 1000;
+  // The simulator's physical radii and trajectory coordinates are SI metres by default.
+  return AU_METRES;
+}
+
+function metresToPositionUnits(unit?: string): number {
+  const normalized = (unit ?? '').trim().toLowerCase().replaceAll(' ', '');
+  if (normalized === 'au' || normalized === 'ua' || normalized === 'astronomicalunit' || normalized === 'astronomicalunits') return 1 / AU_METRES;
+  if (normalized === 'km' || normalized === 'kilometer' || normalized === 'kilometers' || normalized === 'kilometre' || normalized === 'kilometres') return 1 / 1000;
+  // SI metres are the default coordinate unit.
+  return 1;
+}
+
 function particleSlotMap(particles: Particle[]): Map<number, number> {
   return new Map(particles.map((particle, slot) => [particle.index, slot]));
+}
+
+function fitScene(state: SceneApi, selected: number | null, heliocentricOverview: boolean): void {
+  const bounds = new THREE.Box3();
+  const addBodyBounds = (mesh: THREE.Mesh) => {
+    const base = mesh.geometry.boundingSphere?.radius ?? 0;
+    const visualRadius = base * Math.max(mesh.scale.x, mesh.scale.y, mesh.scale.z);
+    bounds.expandByPoint(mesh.position.clone().addScalar(visualRadius));
+    bounds.expandByPoint(mesh.position.clone().addScalar(-visualRadius));
+  };
+
+  if (heliocentricOverview) {
+    // Celestial bodies define the overview; distant debris outliers do not.
+    for (const mesh of state.bodyMeshes.values()) addBodyBounds(mesh);
+  } else {
+    let focusedSlots: Set<number> | null = null;
+    if (selected !== null) {
+      focusedSlots = new Set<number>();
+      const visited = new Set<number>();
+      const visit = (id: number) => {
+        if (visited.has(id)) return;
+        visited.add(id);
+        const slot = state.slotByIndex.get(id);
+        if (slot !== undefined) focusedSlots!.add(slot);
+        for (const child of state.children.get(id) ?? []) visit(child);
+      };
+      visit(selected);
+    }
+    for (let point = 0; point < state.pointSlots.length; point++) {
+      const slot = state.pointSlots[point];
+      if (focusedSlots && !focusedSlots.has(slot)) continue;
+      const offset = point * 3;
+      bounds.expandByPoint(new THREE.Vector3(state.pointPositions[offset], state.pointPositions[offset + 1], state.pointPositions[offset + 2]));
+    }
+    for (const [id, mesh] of state.bodyMeshes) {
+      const slot = state.slotByIndex.get(id);
+      if (focusedSlots && (slot === undefined || !focusedSlots.has(slot))) continue;
+      addBodyBounds(mesh);
+    }
+  }
+
+  if (bounds.isEmpty()) bounds.setFromCenterAndSize(new THREE.Vector3(), new THREE.Vector3(2e6, 2e6, 2e6));
+  const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+  const distance = Math.max(1e6, sphere.radius * 2.7);
+  const direction = new THREE.Vector3(0.8, 0.55, 1).normalize();
+  const target = heliocentricOverview ? new THREE.Vector3(0, 0, 0) : sphere.center;
+  state.cameraGoal = target.clone().addScaledVector(direction, distance);
+  state.homePosition = state.cameraGoal.clone();
+  state.homeTarget = target.clone();
+  state.targetGoal = target.clone();
+  state.controls.minDistance = Math.max(1, distance * 1e-5);
+  state.controls.maxDistance = Math.max(distance * 100, 1e9);
+  state.fit = false;
 }
 
 export default function Scene({ onCameraActions }: { onCameraActions?: (actions: CameraActions) => void }) {
@@ -50,7 +134,11 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
   const frame = useStore((state) => state.frame);
   const selected = useStore((state) => state.selected);
   const select = useStore((state) => state.select);
+  const starScale = useStore((state) => state.starScale);
   const planetScale = useStore((state) => state.planetScale);
+  const moonScale = useStore((state) => state.moonScale);
+  const satelliteScale = useStore((state) => state.satelliteScale);
+  const distanceScaleMode = useStore((state) => state.distanceScaleMode);
   const history = useStore((state) => state.historyFrames);
   const future = useStore((state) => state.futureFrames);
   const playing = useStore((state) => state.playing);
@@ -76,7 +164,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     emptyGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
     const pointMaterial = new THREE.PointsMaterial({
       color: 0xffffff,
-      size: 4,
+      size: Math.max(0.5, Math.min(24, 4 * satelliteScale)),
       sizeAttenuation: false,
       vertexColors: true,
       transparent: false,
@@ -111,7 +199,9 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
       parents: new Map(),
       children: new Map(),
       fit: true,
+      positionsReady: false,
       homePosition: null,
+      homeTarget: null,
       cameraGoal: null,
       targetGoal: null,
     };
@@ -137,7 +227,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
         if (!current) return;
         if (current.homePosition) {
           current.cameraGoal = current.homePosition.clone();
-          current.targetGoal = new THREE.Vector3(0, 0, 0);
+          current.targetGoal = current.homeTarget?.clone() ?? new THREE.Vector3(0, 0, 0);
         } else current.fit = true;
       },
     });
@@ -165,6 +255,21 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
         if (controls.target.distanceTo(current.targetGoal) < 1) current.targetGoal = null;
       }
       controls.update();
+
+      // Keep the perspective depth range matched to the current viewing scale.
+      // A fixed 0.001 .. 1e16 range wastes almost all 24-bit depth-buffer
+      // precision at ordinary viewing distances. That can make a body mesh
+      // incorrectly win the depth test against nearby satellite points even
+      // when those points are geometrically in front of the body.
+      const cameraDistance = Math.max(1, camera.position.distanceTo(controls.target));
+      const near = Math.max(1e-3, cameraDistance * 1e-4);
+      const far = Math.max(1e3, cameraDistance * 1e3, near * 1e7);
+      if (Math.abs(camera.near / near - 1) > 1e-4 || Math.abs(camera.far / far - 1) > 1e-4) {
+        camera.near = near;
+        camera.far = far;
+        camera.updateProjectionMatrix();
+      }
+
       renderer.render(scene, camera);
     };
     animate();
@@ -226,8 +331,8 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
       }
       pointObject.geometry.dispose();
       pointMaterial.dispose();
-      orbitGeometry.dispose();
       (orbitLine.material as THREE.Material).dispose();
+      state.orbitLine.geometry.dispose();
       renderer.dispose();
       host.current?.removeChild(renderer.domElement);
       api.current = null;
@@ -248,6 +353,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
 
     const particles = simulation.ledger.particles;
     state.slotByIndex = particleSlotMap(particles);
+    state.positionsReady = false;
     state.parents = new Map();
     state.children = new Map();
     for (const link of simulation.ledger.interaction_ledger?.satellite_parent_links ?? []) {
@@ -261,6 +367,9 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
 
     const constants = simulation.ledger.resolved_definition?.celestial_constants
       ?? simulation.ledger.celestial_constants ?? {};
+    const positionUnit = simulation.ledger.units?.position ?? simulation.meta.position_unit;
+    const radiusUnitFactor = metresToPositionUnits(positionUnit);
+    const auInPositionUnits = astronomicalUnitInPositionUnits(positionUnit);
     const pointSlots: number[] = [];
     const pointColors: number[] = [];
     for (let slot = 0; slot < particles.length; slot++) {
@@ -271,12 +380,18 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
         pointColors.push(color.r, color.g, color.b);
         continue;
       }
-      const radius = constants[particle.name]?.radius_m
+      const radiusMetres = constants[particle.name]?.radius_m
+        ?? particle.radius_m
         ?? (particle.type === 'Star' ? 7e8 : particle.type === 'Planet' ? 6e6 : 1.7e6);
-      const baseRadius = Math.max(2e4, Math.min(5e7, radius * 0.035));
+      // Ledger radii are in metres, whereas trajectory coordinates may be m, km or AU.
+      // Convert them before constructing meshes so their visual size shares the scene's units.
+      const radiusInPositionUnits = radiusMetres * radiusUnitFactor;
+      const baseRadius = Math.max(auInPositionUnits * 1e-12, Math.min(auInPositionUnits * 0.5, radiusInPositionUnits));
       const color = colors[particle.type] ?? colors.Other;
+      const bodyGeometry = new THREE.SphereGeometry(baseRadius, 20, 12);
+      bodyGeometry.computeBoundingSphere();
       const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(baseRadius, 20, 12),
+        bodyGeometry,
         new THREE.MeshStandardMaterial({ color, roughness: 0.7, emissive: color, emissiveIntensity: particle.type === 'Star' ? 0.2 : 0.02 }),
       );
       mesh.userData.particleIndex = particle.index;
@@ -305,77 +420,72 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     simulation.trajectory.frame(frame).then((data) => {
       if (cancelled || api.current !== state) return;
       const selectedSlot = selected === null ? undefined : state.slotByIndex.get(selected);
-      const originOffset = selectedSlot === undefined ? -1 : selectedSlot * 3;
-      const ox = originOffset >= 0 ? data[originOffset] : 0;
-      const oy = originOffset >= 0 ? data[originOffset + 1] : 0;
-      const oz = originOffset >= 0 ? data[originOffset + 2] : 0;
+      const sunParticle = simulation.ledger.particles.find((particle) => particle.type === 'Star');
+      const sunSlot = sunParticle ? state.slotByIndex.get(sunParticle.index) : undefined;
+      const useLogDistance = distanceScaleMode === 'logarithmic' && sunSlot !== undefined;
+      const sunOffset = useLogDistance ? sunSlot! * 3 : -1;
+      const sunX = sunOffset >= 0 ? data[sunOffset] : 0;
+      const sunY = sunOffset >= 0 ? data[sunOffset + 1] : 0;
+      const sunZ = sunOffset >= 0 ? data[sunOffset + 2] : 0;
+      const au = astronomicalUnitInPositionUnits(simulation.ledger.units?.position ?? simulation.meta.position_unit);
+      const selectedOffset = selectedSlot === undefined ? -1 : selectedSlot * 3;
+      const selectedX = selectedOffset >= 0 ? data[selectedOffset] : sunX;
+      const selectedY = selectedOffset >= 0 ? data[selectedOffset + 1] : sunY;
+      const selectedZ = selectedOffset >= 0 ? data[selectedOffset + 2] : sunZ;
+      // Logarithmic mode is a genuinely heliocentric display projection: keep
+      // the Sun at the origin and never translate the system to the selection.
+      // Linear mode retains the traditional selected-object local origin.
+      // Reuse one scratch vector to avoid per-particle garbage at 100k+.
+      const mappedScratch = new THREE.Vector3();
+      const mapPosition = (x: number, y: number, z: number) => {
+        if (!useLogDistance) return mappedScratch.set(x - (selectedOffset >= 0 ? selectedX : 0), y - (selectedOffset >= 0 ? selectedY : 0), z - (selectedOffset >= 0 ? selectedZ : 0));
+        return logDistanceVector(x - sunX, y - sunY, z - sunZ, au, mappedScratch);
+      };
 
       for (const [id, mesh] of state.bodyMeshes) {
         const slot = state.slotByIndex.get(id);
         if (slot === undefined) continue;
         const offset = slot * 3;
-        mesh.position.set(data[offset] - ox, data[offset + 1] - oy, data[offset + 2] - oz);
+        const mapped = mapPosition(data[offset], data[offset + 1], data[offset + 2]);
+        mesh.position.copy(mapped);
       }
       for (let point = 0; point < state.pointSlots.length; point++) {
         const sourceOffset = state.pointSlots[point] * 3;
         const targetOffset = point * 3;
-        state.pointPositions[targetOffset] = data[sourceOffset] - ox;
-        state.pointPositions[targetOffset + 1] = data[sourceOffset + 1] - oy;
-        state.pointPositions[targetOffset + 2] = data[sourceOffset + 2] - oz;
+        const mapped = mapPosition(data[sourceOffset], data[sourceOffset + 1], data[sourceOffset + 2]);
+        state.pointPositions[targetOffset] = mapped.x;
+        state.pointPositions[targetOffset + 1] = mapped.y;
+        state.pointPositions[targetOffset + 2] = mapped.z;
       }
       state.pointAttribute.needsUpdate = true;
-      if (state.fit) {
-        const bounds = new THREE.Box3();
-        let focusedSlots: Set<number> | null = null;
-        if (selected !== null) {
-          focusedSlots = new Set<number>();
-          const visited = new Set<number>();
-          const visit = (id: number) => {
-            if (visited.has(id)) return;
-            visited.add(id);
-            const slot = state.slotByIndex.get(id);
-            if (slot !== undefined) focusedSlots!.add(slot);
-            for (const child of state.children.get(id) ?? []) visit(child);
-          };
-          visit(selected);
-        }
-        for (let point = 0; point < state.pointSlots.length; point++) {
-          const slot = state.pointSlots[point];
-          if (focusedSlots && !focusedSlots.has(slot)) continue;
-          const offset = point * 3;
-          bounds.expandByPoint(new THREE.Vector3(state.pointPositions[offset], state.pointPositions[offset + 1], state.pointPositions[offset + 2]));
-        }
-        for (const [id, mesh] of state.bodyMeshes) {
-          const slot = state.slotByIndex.get(id);
-          if (focusedSlots && (slot === undefined || !focusedSlots.has(slot))) continue;
-          bounds.expandByPoint(mesh.position);
-        }
-        if (bounds.isEmpty()) bounds.setFromCenterAndSize(new THREE.Vector3(), new THREE.Vector3(2e6, 2e6, 2e6));
-        const sphere = bounds.getBoundingSphere(new THREE.Sphere());
-        const distance = Math.max(1e6, sphere.radius * 2.7);
-        const direction = new THREE.Vector3(0.8, 0.55, 1).normalize();
-        state.cameraGoal = sphere.center.clone().addScaledVector(direction, distance);
-        state.homePosition = state.cameraGoal.clone();
-        state.targetGoal = sphere.center.clone();
-        state.controls.minDistance = Math.max(1, distance * 1e-5);
-        state.controls.maxDistance = Math.max(distance * 100, 1e9);
-        state.fit = false;
-      }
+      state.positionsReady = true;
+      if (state.fit) fitScene(state, selected, useLogDistance);
     }).catch((error: unknown) => {
       if (!cancelled) console.error('Frame load failed', error);
     });
     return () => { cancelled = true; };
-  }, [simulation, frame, selected]);
+  }, [simulation, frame, selected, distanceScaleMode]);
 
   useEffect(() => {
     const state = api.current;
     if (!state) return;
     for (const [id, mesh] of state.bodyMeshes) {
       const particle = simulation?.ledger.particles[state.slotByIndex.get(id) ?? -1];
-      const factor = particle?.type === 'Planet' || particle?.type === 'Moon' ? planetScale : 1;
+      const factor = !particle ? 1 : particle.type === 'Star' ? starScale : particle.type === 'Planet' ? planetScale : particle.type === 'Moon' ? moonScale : 1;
       mesh.scale.setScalar(factor);
     }
-  }, [simulation, planetScale]);
+    const points = state.pointObject.material as THREE.PointsMaterial;
+    points.size = Math.max(0.5, Math.min(24, 4 * satelliteScale));
+    state.fit = true;
+    if (state.positionsReady) {
+      const hasStar = simulation?.ledger.particles.some((particle) => particle.type === 'Star') ?? false;
+      fitScene(state, selected, distanceScaleMode === 'logarithmic' && hasStar);
+    }
+  }, [simulation, starScale, planetScale, moonScale, satelliteScale]);
+
+  useEffect(() => {
+    if (api.current) api.current.fit = true;
+  }, [selected, distanceScaleMode]);
 
   const orbitFrame = playing ? -1 : frame;
   useEffect(() => {
@@ -387,8 +497,10 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     const selectedSlot = state.slotByIndex.get(selected);
     if (selectedSlot === undefined) return;
     const parentId = state.parents.get(selected);
+    const parentSlot = parentId === undefined ? undefined : state.slotByIndex.get(parentId);
     const star = simulation.ledger.particles.find((particle) => particle.type === 'Star');
-    const referenceId = parentId ?? (star && star.index !== selected ? star.index : undefined);
+    const useLogDistance = distanceScaleMode === 'logarithmic' && !!star && star.index !== selected;
+    const referenceId = useLogDistance ? star!.index : (parentSlot !== undefined ? parentId : (star && star.index !== selected ? star.index : undefined));
     const referenceSlot = referenceId === undefined ? undefined : state.slotByIndex.get(referenceId);
 
     // TRJX v2 is frame-major. Reading one particle's orbit still requires reading
@@ -425,15 +537,32 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
           const referenceX = hasReference ? pathData[sourceOffset + 3] : 0;
           const referenceY = hasReference ? pathData[sourceOffset + 4] : 0;
           const referenceZ = hasReference ? pathData[sourceOffset + 5] : 0;
-          positions[targetOffset] = pathData[sourceOffset] - referenceX + referenceNowX - selectedNowX;
-          positions[targetOffset + 1] = pathData[sourceOffset + 1] - referenceY + referenceNowY - selectedNowY;
-          positions[targetOffset + 2] = pathData[sourceOffset + 2] - referenceZ + referenceNowZ - selectedNowZ;
+          if (useLogDistance && hasReference) {
+            const au = astronomicalUnitInPositionUnits(simulation.ledger.units?.position ?? simulation.meta.position_unit);
+            // Keep the selected orbit in the same Sun-centred coordinates as the scene.
+            const mapped = logDistanceVector(
+              pathData[sourceOffset] - referenceX,
+              pathData[sourceOffset + 1] - referenceY,
+              pathData[sourceOffset + 2] - referenceZ,
+              au,
+            );
+            positions[targetOffset] = mapped.x;
+            positions[targetOffset + 1] = mapped.y;
+            positions[targetOffset + 2] = mapped.z;
+          } else {
+            positions[targetOffset] = pathData[sourceOffset] - referenceX + referenceNowX - selectedNowX;
+            positions[targetOffset + 1] = pathData[sourceOffset + 1] - referenceY + referenceNowY - selectedNowY;
+            positions[targetOffset + 2] = pathData[sourceOffset + 2] - referenceZ + referenceNowZ - selectedNowZ;
+          }
         }
         const oldAttribute = state.orbitLine.geometry.getAttribute('position') as THREE.BufferAttribute;
         if (oldAttribute && oldAttribute.count === positions.length / 3) {
           (oldAttribute.array as Float32Array).set(positions);
           oldAttribute.needsUpdate = true;
         } else {
+          // Dispose the previous GPU buffer before replacing an attribute of a different length.
+          state.orbitLine.geometry.dispose();
+          state.orbitLine.geometry = new THREE.BufferGeometry();
           state.orbitLine.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage));
         }
         state.orbitLine.geometry.setDrawRange(0, positions.length / 3);
@@ -446,11 +575,8 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
       if (!cancelled) console.error('Orbit load failed', error);
     });
     return () => { cancelled = true; };
-  }, [simulation, selected, orbitFrame, history, future]);
+  }, [simulation, selected, orbitFrame, history, future, distanceScaleMode]);
 
-  useEffect(() => {
-    if (api.current) api.current.fit = true;
-  }, [selected]);
 
   return (
     <div className="scene-wrap" ref={host}>
