@@ -1,6 +1,6 @@
 {
   "name": "satviz",
-  "version": "0.3.0",
+  "version": "0.3.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "cors": "^2.8.5",
     "express": "^4.21.2",
     "lucide-react": "^0.468.0",
     "multer": "^1.4.5-lts.1",
@@ -19,8 +18,7 @@
     "zustand": "^5.0.3"
   },
   "devDependencies": {
-    "@types/cors": "^2.8.17",
-    "@types/express": "^5.0.0",
+    "@types/express": "^4.17.21",
     "@types/multer": "^1.4.12",
     "@types/node": "^22.10.5",
     "@types/react": "^18.3.18",
