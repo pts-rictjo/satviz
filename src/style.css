@@ -4,3 +4,19 @@
 @media(max-width:620px){.app-shell{height:auto;min-height:100vh;overflow:visible}.workspace{display:flex;flex-direction:column}.sidebar{max-height:48vh}.object-section{min-height:120px}.viewport{height:70vh;min-height:520px}.top-status{font-size:8px}.viewport-head h1{font-size:16px}.view-chip{display:none}footer{font-size:7px}.selected-panel{display:none}}
 
 .source-tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border:1px solid #26384d;border-radius:6px;background:#0b1522;margin-bottom:10px}.source-tabs button{border:0;background:transparent;color:#7389a2;border-radius:4px;padding:7px 3px;font:8px 'DM Mono';letter-spacing:.5px;cursor:pointer}.source-tabs button.chosen{background:#183442;color:#8ce0df}.server-select{display:flex;gap:6px}.server-select select{flex:1;min-width:0;background:#101b2b;border:1px solid #26384d;border-radius:5px;color:#cbd9e8;padding:8px;font-size:10px}.server-select button{width:32px;border:1px solid #26384d;background:#132437;color:#9acfd0;border-radius:5px;cursor:pointer}
+.object-list>div>.object-row{margin-bottom:1px}.object-list>div>div{border-left:1px solid #203448;margin-left:10px}
+
+/* Right-edge collapsible visualisation controls */
+.view-drawer{position:absolute;z-index:5;right:0;top:50%;transform:translateX(calc(100% - 34px));transition:transform .22s ease;display:flex;align-items:stretch;max-width:min(270px,calc(100% - 12px));}
+.view-drawer.open{transform:translateX(0)}
+.drawer-toggle{align-self:flex-start;margin-top:8px;width:34px;height:48px;display:grid;place-items:center;border:1px solid #315366;border-right:0;border-radius:8px 0 0 8px;background:#102331ed;color:#9ce0df;cursor:pointer;box-shadow:0 4px 18px #0007}
+.drawer-content{width:236px;max-height:min(70vh,520px);overflow:auto;padding:14px;border:1px solid #315366;border-right:0;border-radius:0 0 0 9px;background:#091522f2;backdrop-filter:blur(9px);box-shadow:0 8px 28px #0008}
+.drawer-heading{display:flex;flex-direction:column;gap:4px;margin-bottom:13px;font:9px 'DM Mono';letter-spacing:1px;color:#b8d7e2}.drawer-heading small{font-size:7px;color:#66869b;letter-spacing:1.2px}
+.zoom-buttons{display:grid;grid-template-columns:1fr 1fr;gap:6px}.zoom-buttons button{display:flex;align-items:center;justify-content:center;gap:6px;min-height:34px;border:1px solid #2a4659;border-radius:5px;background:#112437;color:#b5d5e0;font:8px 'DM Mono';letter-spacing:.5px;cursor:pointer}.zoom-buttons button:last-child{grid-column:1/3;background:#132d36;border-color:#32606a;color:#a6e2df}.zoom-buttons button:disabled{opacity:.4;cursor:not-allowed}.drawer-divider{height:1px;background:#23384b;margin:13px 0}
+.drawer-slider{display:grid;grid-template-columns:1fr auto;gap:8px 6px;margin:12px 0;color:#8298ae;font:8px 'DM Mono';letter-spacing:.55px}.drawer-slider b{font-weight:500;color:#bfe4e4}.drawer-slider input{grid-column:1/3;width:100%;height:4px;margin:2px 0 0;accent-color:#58c4c5;cursor:pointer}.overview-button{width:100%;margin-top:5px;padding:8px;border:1px solid #315867;border-radius:5px;background:#15313c;color:#a6e2df;font:8px 'DM Mono';cursor:pointer}.drawer-empty{color:#738ba0;font-size:10px;line-height:1.5}
+@media(max-width:620px){.view-drawer{top:42%;max-width:calc(100% - 8px)}.drawer-content{width:218px}.scene-legend{right:42px}}
+
+/* v0.3.0: virtualised hierarchy rows */
+.object-list{position:relative;overflow:auto;min-height:80px;contain:content;}
+.virtual-list-spacer{width:100%;min-width:0;}
+.virtual-object-row{margin:0;border-radius:0;box-sizing:border-box;overflow:hidden;}
