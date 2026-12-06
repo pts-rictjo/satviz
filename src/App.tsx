@@ -2,15 +2,30 @@ import {useEffect,useMemo,useRef,useState} from "react";
 import {Activity,Atom,ChevronRight,ChevronLeft,FileUp,Pause,Play,Search,SkipBack,SkipForward,Orbit,Info,AlertCircle,ZoomIn,ZoomOut,RotateCcw} from "lucide-react";
 import Scene,{type CameraActions} from "./components/Scene";
 import {loadSimulation} from "./lib/loadSimulation";
-import {useStore} from "./store";
+import {useStore, SCALE_PRESETS, type ScalePresetId} from "./store";
 import type {Particle} from "./types";
+
+// Slider position is linear, but the displayed body-size multiplier is logarithmic.
+const BODY_SCALE_MIN = 0.01;
+const BODY_SCALE_MAX = 1000;
+const BODY_SCALE_STEPS = 1000;
+const POINT_SCALE_MIN = 0.125;
+const POINT_SCALE_MAX = 6;
+const scaleToSlider = (scale: number, min = BODY_SCALE_MIN, max = BODY_SCALE_MAX) => Math.round(
+ Math.max(0, Math.min(1, (Math.log10(scale) - Math.log10(min)) / (Math.log10(max) - Math.log10(min)))) * BODY_SCALE_STEPS
+);
+const sliderToScale = (position: number, min = BODY_SCALE_MIN, max = BODY_SCALE_MAX) => min * Math.pow(
+ max / min, position / BODY_SCALE_STEPS
+);
+const formatScale = (scale: number) => scale >= 10 ? scale.toFixed(1) : scale >= 1 ? scale.toFixed(2) : scale.toPrecision(2);
 export default function App(){
  const [trj,setTrj]=useState<File|null>(null),[meta,setMeta]=useState<File|null>(null),[ledger,setLedger]=useState<File|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[query,setQuery]=useState("");
  const [controlsOpen,setControlsOpen]=useState(false),[cameraActions,setCameraActions]=useState<CameraActions|null>(null),[listScrollTop,setListScrollTop]=useState(0);
  const [sourceMode,setSourceMode]=useState<"browser"|"server">("browser"),[serverRuns,setServerRuns]=useState<Array<{name:string;meta:string;ledger:string}>>([]),[serverRun,setServerRun]=useState("");
- const sim=useStore(s=>s.simulation),setSim=useStore(s=>s.setSimulation),planetScale=useStore(s=>s.planetScale),setPlanetScale=useStore(s=>s.setPlanetScale),historyFrames=useStore(s=>s.historyFrames),setHistoryFrames=useStore(s=>s.setHistoryFrames),futureFrames=useStore(s=>s.futureFrames),setFutureFrames=useStore(s=>s.setFutureFrames),frame=useStore(s=>s.frame),setFrame=useStore(s=>s.setFrame),selected=useStore(s=>s.selected),select=useStore(s=>s.select),playing=useStore(s=>s.playing),setPlaying=useStore(s=>s.setPlaying),speed=useStore(s=>s.speed),setSpeed=useStore(s=>s.setSpeed);
+ const sim=useStore(s=>s.simulation),setSim=useStore(s=>s.setSimulation),starScale=useStore(s=>s.starScale),setStarScale=useStore(s=>s.setStarScale),planetScale=useStore(s=>s.planetScale),setPlanetScale=useStore(s=>s.setPlanetScale),moonScale=useStore(s=>s.moonScale),setMoonScale=useStore(s=>s.setMoonScale),satelliteScale=useStore(s=>s.satelliteScale),setSatelliteScale=useStore(s=>s.setSatelliteScale),activePreset=useStore(s=>s.activePreset),setActivePreset=useStore(s=>s.setActivePreset),resetActivePreset=useStore(s=>s.resetActivePreset),distanceScaleMode=useStore(s=>s.distanceScaleMode),setDistanceScaleMode=useStore(s=>s.setDistanceScaleMode),historyFrames=useStore(s=>s.historyFrames),setHistoryFrames=useStore(s=>s.setHistoryFrames),futureFrames=useStore(s=>s.futureFrames),setFutureFrames=useStore(s=>s.setFutureFrames),frame=useStore(s=>s.frame),setFrame=useStore(s=>s.setFrame),selected=useStore(s=>s.selected),select=useStore(s=>s.select),playing=useStore(s=>s.playing),setPlaying=useStore(s=>s.setPlaying),speed=useStore(s=>s.speed),setSpeed=useStore(s=>s.setSpeed);
  const inputTrj=useRef<HTMLInputElement>(null),inputMeta=useRef<HTMLInputElement>(null),inputLedger=useRef<HTMLInputElement>(null);
  const particles=sim?.ledger.particles??[];
+ const hasStar=particles.some(p=>p.type==="Star");
  const hierarchy=useMemo(()=>{
   const byIndex=new Map<number,Particle>();
   const children=new Map<number,number[]>();
@@ -56,7 +71,7 @@ export default function App(){
  useEffect(()=>{if(!playing||!sim)return;const id=window.setInterval(()=>{const f=useStore.getState().frame;if(f>=sim.trajectory.frameCount-1){setPlaying(false);return;}setFrame(Math.min(sim.trajectory.frameCount-1,f+Math.max(1,Math.round(speed))));},80);return()=>clearInterval(id);},[playing,sim,speed,setFrame,setPlaying]);
  const choose=(p:Particle)=>select(p.index);
  return <main className="app-shell">
-  <header className="topbar"><div className="brand"><div className="brand-mark"><Atom size={21}/></div><div><strong>SATELLITIC</strong><span>TRAJECTORY EXPLORER</span></div></div><div className="top-status"><span className="status-dot"/>{sim?"SIMULATION LOADED":"AWAITING DATA"}<span className="version">v0.3.0 · MAIN SIMULATOR</span></div></header>
+  <header className="topbar"><div className="brand"><div className="brand-mark"><Atom size={21}/></div><div><strong>SATELLITIC</strong><span>TRAJECTORY EXPLORER</span></div></div><div className="top-status"><span className="status-dot"/>{sim?"SIMULATION LOADED":"AWAITING DATA"}<span className="version">v0.3.8 · MAIN SIMULATOR</span></div></header>
   <div className="workspace">
    <aside className="sidebar">
     <section className="panel-section"><div className="section-title"><span>DATA SOURCE</span><span className="step-tag">01 / LOAD</span></div>
@@ -93,7 +108,22 @@ export default function App(){
      <button className="drawer-toggle" onClick={()=>setControlsOpen(v=>!v)} aria-label={controlsOpen?"Collapse view controls":"Expand view controls"} title={controlsOpen?"Collapse controls":"View and rendering controls"}>{controlsOpen?<ChevronRight size={19}/>:<ChevronLeft size={19}/>}</button>
      <div className="drawer-content"><div className="drawer-heading"><span>VIEW & RENDERING</span><small>SCENE CONTROLS</small></div>
       <div className="zoom-buttons"><button onClick={()=>cameraActions?.zoomIn()} disabled={!sim} title="Zoom in"><ZoomIn size={17}/><span>ZOOM IN</span></button><button onClick={()=>cameraActions?.zoomOut()} disabled={!sim} title="Zoom out"><ZoomOut size={17}/><span>ZOOM OUT</span></button><button onClick={()=>cameraActions?.reset()} disabled={!sim} title="Reset camera"><RotateCcw size={16}/><span>RESET VIEW</span></button></div>
-      {sim?<><div className="drawer-divider"/><label className="drawer-slider">PLANET SIZE <b>{planetScale.toFixed(1)}×</b><input type="range" min="0.25" max="5" step="0.05" value={planetScale} onChange={e=>setPlanetScale(Number(e.target.value))}/></label><label className="drawer-slider">ORBIT HISTORY <b>{historyFrames} frames</b><input type="range" min="0" max={Math.min(2000,sim.trajectory.frameCount-1)} step="10" value={historyFrames} onChange={e=>setHistoryFrames(Number(e.target.value))}/></label><label className="drawer-slider">RECORDED FUTURE <b>{futureFrames} frames</b><input type="range" min="0" max={Math.min(2000,sim.trajectory.frameCount-1)} step="10" value={futureFrames} onChange={e=>setFutureFrames(Number(e.target.value))}/></label>{selected!==null&&<button className="overview-button" onClick={()=>select(null)}>RETURN TO OVERVIEW</button>}</>:<p className="drawer-empty">Load a simulation to access view controls.</p>}
+      {sim?<><div className="drawer-divider"/><div className="scale-group-heading">SCENE PRESET <small>SAVED LOCALLY</small></div>
+      <div className="preset-list" role="group" aria-label="Scene scaling preset">{(Object.keys(SCALE_PRESETS) as ScalePresetId[]).map(id=><button key={id} type="button" className={`preset-button ${activePreset===id?"active":""}`} aria-pressed={activePreset===id} title={SCALE_PRESETS[id].description} onClick={()=>setActivePreset(id)}>{SCALE_PRESETS[id].label}</button>)}</div>
+      <div className="preset-caption">{SCALE_PRESETS[activePreset].description}</div>
+      <div className="scale-group-heading">DISTANCE PROJECTION <small>VISUAL ONLY</small></div>
+      <div className="distance-mode-toggle" role="group" aria-label="Distance scale mode">
+       <button type="button" className={distanceScaleMode==="linear"?"active":""} aria-pressed={distanceScaleMode==="linear"} onClick={()=>setDistanceScaleMode("linear")}>LINEAR</button>
+       <button type="button" disabled={!hasStar} className={distanceScaleMode==="logarithmic"?"active":""} aria-pressed={distanceScaleMode==="logarithmic"} onClick={()=>setDistanceScaleMode("logarithmic")}>LOGARITHMIC</button>
+      </div>
+      <div className="preset-caption">{distanceScaleMode==="logarithmic"?(hasStar?"Sun-centred logarithmic distances. 1 AU remains 1 AU; outer-system distances are compressed. Orbital geometry is visually distorted.":"Logarithmic mode requires a Star object in the loaded simulation."):"True linear distances. Use for geometrically proportional local views."}</div>
+      <div className="scale-group-heading">CELESTIAL BODY SCALE <small>INDEPENDENT · LOGARITHMIC · UP TO 1000×</small></div>
+      <label className="drawer-slider">STARS <b>{formatScale(starScale)}×</b><input aria-label="Star size scale" type="range" min="0" max={BODY_SCALE_STEPS} step="1" value={scaleToSlider(starScale)} onChange={e=>setStarScale(sliderToScale(Number(e.target.value)))}/></label>
+      <label className="drawer-slider">PLANETS <b>{formatScale(planetScale)}×</b><input aria-label="Planet size scale" type="range" min="0" max={BODY_SCALE_STEPS} step="1" value={scaleToSlider(planetScale)} onChange={e=>setPlanetScale(sliderToScale(Number(e.target.value)))}/></label>
+      <label className="drawer-slider">MOONS <b>{formatScale(moonScale)}×</b><input aria-label="Moon size scale" type="range" min="0" max={BODY_SCALE_STEPS} step="1" value={scaleToSlider(moonScale)} onChange={e=>setMoonScale(sliderToScale(Number(e.target.value)))}/></label>
+      <label className="drawer-slider">SATELLITES & DEBRIS <b>{formatScale(satelliteScale)}×</b><input aria-label="Satellite and debris point size scale" type="range" min="0" max={BODY_SCALE_STEPS} step="1" value={scaleToSlider(satelliteScale,POINT_SCALE_MIN,POINT_SCALE_MAX)} onChange={e=>setSatelliteScale(sliderToScale(Number(e.target.value),POINT_SCALE_MIN,POINT_SCALE_MAX))}/><small className="scale-range-hint">0.125× · 1× · 6× (0.5–24 px)</small></label>
+      <button className="preset-reset-button" type="button" onClick={resetActivePreset}>RESET “{SCALE_PRESETS[activePreset].label.toUpperCase()}” PRESET</button>
+      <label className="drawer-slider">ORBIT HISTORY <b>{historyFrames} frames</b><input type="range" min="0" max={Math.min(2000,sim.trajectory.frameCount-1)} step="10" value={Math.min(historyFrames,Math.min(2000,sim.trajectory.frameCount-1))} onChange={e=>setHistoryFrames(Number(e.target.value))}/></label><label className="drawer-slider">RECORDED FUTURE <b>{futureFrames} frames</b><input type="range" min="0" max={Math.min(2000,sim.trajectory.frameCount-1)} step="10" value={Math.min(futureFrames,Math.min(2000,sim.trajectory.frameCount-1))} onChange={e=>setFutureFrames(Number(e.target.value))}/></label>{selected!==null&&<button className="overview-button" onClick={()=>select(null)}>RETURN TO OVERVIEW</button>}</>:<p className="drawer-empty">Load a simulation to access view controls.</p>}
      </div>
     </div>
     <div className="scene-legend"><span><i className="legend-star"/> STAR</span><span><i className="legend-planet"/> PLANET</span><span><i className="legend-moon"/> MOON</span><span><i className="legend-sat"/> SATELLITE</span></div>
