@@ -1,57 +1,460 @@
-import {useEffect,useRef} from "react";
-import * as THREE from "three";
-import {OrbitControls} from "three/examples/jsm/controls/OrbitControls.js";
-import {useStore} from "../store";
-import type {Particle} from "../types";
+import { useEffect, useRef } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { useStore } from '../store';
+import type { Particle, Simulation } from '../types';
 
-const typeColor:Record<string,number>={Star:0xffd58a,Planet:0x5ba9ff,Moon:0xb8c5d6,Satellite:0x57e3d0,Debris:0xff8a78,Other:0x9ca3af};
-const clamp=(v:number,a:number,b:number)=>Math.max(a,Math.min(b,v));
-export default function Scene(){
- const host=useRef<HTMLDivElement>(null), api=useRef<{scene:THREE.Scene;camera:THREE.PerspectiveCamera;renderer:THREE.WebGLRenderer;controls:OrbitControls;meshes:THREE.Mesh[];trails:THREE.Line[];ray:THREE.Raycaster;pointer:THREE.Vector2}|null>(null);
- const sim=useStore(s=>s.simulation),frame=useStore(s=>s.frame),selected=useStore(s=>s.selected),select=useStore(s=>s.select);
- useEffect(()=>{
-  if(!host.current)return;
-  const scene=new THREE.Scene();scene.background=new THREE.Color("#070b14");scene.fog=new THREE.FogExp2("#070b14",0.00000000000000002);
-  const camera=new THREE.PerspectiveCamera(48,1,0.01,1e16);camera.position.set(0,0,5e11);
-  const renderer=new THREE.WebGLRenderer({antialias:true,alpha:false});renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=THREE.SRGBColorSpace;host.current.appendChild(renderer.domElement);
-  const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.dampingFactor=.07;controls.minDistance=.01;controls.maxDistance=1e15;
-  scene.add(new THREE.AmbientLight(0xffffff,1.3));const light=new THREE.PointLight(0xffffff,2);scene.add(light);
-  const starGeo=new THREE.BufferGeometry(),starPos=[] as number[];for(let i=0;i<1400;i++){const r=8e11*Math.random(),a=Math.random()*Math.PI*2,b=Math.acos(2*Math.random()-1);starPos.push(r*Math.sin(b)*Math.cos(a),r*Math.sin(b)*Math.sin(a),r*Math.cos(b));}starGeo.setAttribute("position",new THREE.Float32BufferAttribute(starPos,3));scene.add(new THREE.Points(starGeo,new THREE.PointsMaterial({color:0x8394b2,size:1.3,sizeAttenuation:false,transparent:true,opacity:.65})));
-  const meshes:THREE.Mesh[]=[],trails:THREE.Line[]=[];
-  api.current={scene,camera,renderer,controls,meshes,trails,ray:new THREE.Raycaster(),pointer:new THREE.Vector2()};
-  const resize=()=>{if(!host.current)return;const w=host.current.clientWidth,h=host.current.clientHeight;camera.aspect=w/Math.max(1,h);camera.updateProjectionMatrix();renderer.setSize(w,h);};resize();const ro=new ResizeObserver(resize);ro.observe(host.current);
-  let raf=0;const animate=()=>{raf=requestAnimationFrame(animate);controls.update();renderer.render(scene,camera);};animate();
-  const onClick=(e:PointerEvent)=>{const a=api.current;if(!a)return;const rect=renderer.domElement.getBoundingClientRect();a.pointer.set((e.clientX-rect.left)/rect.width*2-1,-((e.clientY-rect.top)/rect.height)*2+1);a.ray.setFromCamera(a.pointer,camera);const hits=a.ray.intersectObjects(a.meshes);if(hits.length)select(Number(hits[0].object.userData.index));};renderer.domElement.addEventListener("pointerdown",onClick);
-  return()=>{cancelAnimationFrame(raf);ro.disconnect();renderer.domElement.removeEventListener("pointerdown",onClick);controls.dispose();renderer.dispose();host.current?.removeChild(renderer.domElement);api.current=null;};
- },[select]);
- useEffect(()=>{
-  const a=api.current;if(!a||!sim)return;
-  for(const m of a.meshes){a.scene.remove(m);m.geometry.dispose();(m.material as THREE.Material).dispose();}for(const l of a.trails){a.scene.remove(l);l.geometry.dispose();(l.material as THREE.Material).dispose();}a.meshes.length=0;a.trails.length=0;
-  const {ledger,trajectory}=sim;
-  const constants=ledger.resolved_definition?.celestial_constants??ledger.celestial_constants??{};
-  const maxRadius=Math.max(1,...Object.values(constants).map(v=>v.radius_m??0));
-  const scale=1; // SI metres; camera fitting below is based on actual system extent.
-  const frame0=trajectory.positions;
-  let extent=0;for(let i=0;i<trajectory.particleCount;i++){const k=i*3;extent=Math.max(extent,Math.hypot(frame0[k],frame0[k+1],frame0[k+2]));}
-  const cameraDistance=Math.max(2e7,extent*2.7);a.camera.position.set(cameraDistance*.65,cameraDistance*.45,cameraDistance);a.controls.target.set(0,0,0);a.controls.update();a.controls.maxDistance=Math.max(cameraDistance*100,1e9);
-  const parentOf=new Map<number,number>();for(const link of ledger.interaction_ledger?.satellite_parent_links??[])for(const ix of link.satellite_indices)parentOf.set(ix,link.parent_index);
-  const getRadius=(p:Particle)=>constants[p.name]?.radius_m??(p.type==="Star"?7e8:p.type==="Planet"?6e6:p.type==="Moon"?1.7e6:2e5);
-  ledger.particles.forEach((p,i)=>{
-    const radius=getRadius(p),visual=clamp(radius*.035,Math.max(extent*0.000003,2e4),Math.max(extent*.012,5e4));
-    const geometry=new THREE.SphereGeometry(visual,24,16),material=new THREE.MeshStandardMaterial({color:typeColor[p.type]??0xaab4c3,roughness:.72,metalness:p.type==="Satellite"?.35:.05,emissive:typeColor[p.type]??0,emissiveIntensity:p.type==="Star"?.2:.025});
-    const mesh=new THREE.Mesh(geometry,material);mesh.userData.index=i;mesh.name=p.name;a.scene.add(mesh);a.meshes.push(mesh);
-    // Trail from first to current frame, sampled to a maximum of ~350 points.
-    const count=Math.max(2,Math.min(350,trajectory.frameCount));const pts:THREE.Vector3[]=[];
-    for(let j=0;j<count;j++){const f=Math.round(j*(Math.max(0,frame-1))/Math.max(1,count-1));const k=(f*trajectory.particleCount+i)*3;pts.push(new THREE.Vector3(trajectory.positions[k],trajectory.positions[k+1],trajectory.positions[k+2]));}
-    const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:typeColor[p.type]??0x8795a8,transparent:true,opacity:.35}));a.scene.add(line);a.trails.push(line);
-  });
-  (a as any).parentOf=parentOf;(a as any).maxRadius=maxRadius;
- },[sim]);
- useEffect(()=>{
-  const a=api.current;if(!a||!sim)return;const {trajectory,ledger}=sim;
-  for(let i=0;i<trajectory.particleCount;i++){const k=(frame*trajectory.particleCount+i)*3,m=a.meshes[i];m.position.set(trajectory.positions[k],trajectory.positions[k+1],trajectory.positions[k+2]);}
-  a.trails.forEach((line,i)=>{const count=Math.max(2,Math.min(350,frame+1)),pts:THREE.Vector3[]=[];for(let j=0;j<count;j++){const f=Math.round(j*(frame)/Math.max(1,count-1));const k=(f*trajectory.particleCount+i)*3;pts.push(new THREE.Vector3(trajectory.positions[k],trajectory.positions[k+1],trajectory.positions[k+2]));}line.geometry.dispose();line.geometry=new THREE.BufferGeometry().setFromPoints(pts);});
-  if(selected!==null&&a.meshes[selected]){const mesh=a.meshes[selected],target=mesh.position.clone();a.controls.target.lerp(target,.22);const distance=Math.max(mesh.geometry.boundingSphere?.radius??1,1)*18;const offset=a.camera.position.clone().sub(a.controls.target);if(offset.length()>distance*30){offset.setLength(distance*5);a.camera.position.copy(target.clone().add(offset));}a.controls.update();}
- },[sim,frame,selected]);
- return <div className="scene-wrap" ref={host}><div className="scene-hint">Dra för att rotera · scrolla för zoom · klicka på en kropp</div></div>;
+export type CameraActions = { zoomIn: () => void; zoomOut: () => void; reset: () => void };
+
+const colors: Record<string, number> = {
+  Star: 0xffd58a,
+  Planet: 0x5ba9ff,
+  Moon: 0xb8c5d6,
+  Satellite: 0x57e3d0,
+  Debris: 0xff8a78,
+  Other: 0x9ca3af,
+};
+const bodyTypes = new Set(['Star', 'Planet', 'Moon']);
+const colorFor = (type: string) => new THREE.Color(colors[type] ?? colors.Other);
+
+type SceneApi = {
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  renderer: THREE.WebGLRenderer;
+  controls: OrbitControls;
+  bodyMeshes: Map<number, THREE.Mesh>;
+  pointSlots: Uint32Array;
+  pointObject: THREE.Points;
+  pointPositions: Float32Array;
+  pointAttribute: THREE.BufferAttribute;
+  orbitLine: THREE.Line;
+  raycaster: THREE.Raycaster;
+  pointer: THREE.Vector2;
+  slotByIndex: Map<number, number>;
+  parents: Map<number, number>;
+  children: Map<number, number[]>;
+  fit: boolean;
+  homePosition: THREE.Vector3 | null;
+  cameraGoal: THREE.Vector3 | null;
+  targetGoal: THREE.Vector3 | null;
+};
+
+function particleSlotMap(particles: Particle[]): Map<number, number> {
+  return new Map(particles.map((particle, slot) => [particle.index, slot]));
+}
+
+export default function Scene({ onCameraActions }: { onCameraActions?: (actions: CameraActions) => void }) {
+  const host = useRef<HTMLDivElement>(null);
+  const api = useRef<SceneApi | null>(null);
+  const simulation = useStore((state) => state.simulation);
+  const frame = useStore((state) => state.frame);
+  const selected = useStore((state) => state.selected);
+  const select = useStore((state) => state.select);
+  const planetScale = useStore((state) => state.planetScale);
+  const history = useStore((state) => state.historyFrames);
+  const future = useStore((state) => state.futureFrames);
+  const playing = useStore((state) => state.playing);
+  const simulationRef = useRef<Simulation | null>(simulation);
+  simulationRef.current = simulation;
+
+  useEffect(() => {
+    if (!host.current) return;
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#070b14');
+    const camera = new THREE.PerspectiveCamera(48, 1, 0.001, 1e16);
+    camera.position.set(0, 0, 1e9);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    host.current.appendChild(renderer.domElement);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    scene.add(new THREE.AmbientLight(0xffffff, 1.4));
+    scene.add(new THREE.PointLight(0xffffff, 2));
+
+    const emptyGeometry = new THREE.BufferGeometry();
+    emptyGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    emptyGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
+    const pointMaterial = new THREE.PointsMaterial({
+      color: 0xffffff,
+      size: 4,
+      sizeAttenuation: false,
+      vertexColors: true,
+      transparent: false,
+    });
+    const pointObject = new THREE.Points(emptyGeometry, pointMaterial);
+    pointObject.frustumCulled = false;
+    scene.add(pointObject);
+
+    const orbitGeometry = new THREE.BufferGeometry();
+    orbitGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3).setUsage(THREE.DynamicDrawUsage));
+    const orbitLine = new THREE.Line(
+      orbitGeometry,
+      new THREE.LineBasicMaterial({ color: 0x75d8dc, transparent: true, opacity: 0.72 }),
+    );
+    orbitLine.visible = false;
+    scene.add(orbitLine);
+
+    const state: SceneApi = {
+      scene,
+      camera,
+      renderer,
+      controls,
+      bodyMeshes: new Map(),
+      pointSlots: new Uint32Array(0),
+      pointObject,
+      pointPositions: new Float32Array(0),
+      pointAttribute: emptyGeometry.getAttribute('position') as THREE.BufferAttribute,
+      orbitLine,
+      raycaster: new THREE.Raycaster(),
+      pointer: new THREE.Vector2(),
+      slotByIndex: new Map(),
+      parents: new Map(),
+      children: new Map(),
+      fit: true,
+      homePosition: null,
+      cameraGoal: null,
+      targetGoal: null,
+    };
+    api.current = state;
+
+    onCameraActions?.({
+      zoomIn: () => {
+        const current = api.current;
+        if (!current) return;
+        const offset = current.camera.position.clone().sub(current.controls.target).multiplyScalar(0.78);
+        if (offset.length() < Math.max(1, current.controls.minDistance || 1)) offset.setLength(Math.max(1, current.controls.minDistance || 1));
+        current.camera.position.copy(current.controls.target).add(offset);
+      },
+      zoomOut: () => {
+        const current = api.current;
+        if (!current) return;
+        const offset = current.camera.position.clone().sub(current.controls.target).multiplyScalar(1.28);
+        if (offset.length() > current.controls.maxDistance) offset.setLength(current.controls.maxDistance);
+        current.camera.position.copy(current.controls.target).add(offset);
+      },
+      reset: () => {
+        const current = api.current;
+        if (!current) return;
+        if (current.homePosition) {
+          current.cameraGoal = current.homePosition.clone();
+          current.targetGoal = new THREE.Vector3(0, 0, 0);
+        } else current.fit = true;
+      },
+    });
+
+    const resize = () => {
+      if (!host.current) return;
+      camera.aspect = host.current.clientWidth / Math.max(1, host.current.clientHeight);
+      camera.updateProjectionMatrix();
+      renderer.setSize(host.current.clientWidth, host.current.clientHeight);
+    };
+    resize();
+    const resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(host.current);
+
+    let animationFrame = 0;
+    const animate = () => {
+      animationFrame = requestAnimationFrame(animate);
+      const current = api.current;
+      if (current?.cameraGoal) {
+        camera.position.lerp(current.cameraGoal, 0.09);
+        if (camera.position.distanceTo(current.cameraGoal) < 1) current.cameraGoal = null;
+      }
+      if (current?.targetGoal) {
+        controls.target.lerp(current.targetGoal, 0.12);
+        if (controls.target.distanceTo(current.targetGoal) < 1) current.targetGoal = null;
+      }
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    let pointerDown: { x: number; y: number } | null = null;
+    const onPointerDown = (event: PointerEvent) => { pointerDown = { x: event.clientX, y: event.clientY }; };
+    const onPointerUp = (event: PointerEvent) => {
+      if (!pointerDown) return;
+      const moved = Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y);
+      pointerDown = null;
+      if (moved > 5) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      state.pointer.set((event.clientX - rect.left) / rect.width * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+      state.raycaster.setFromCamera(state.pointer, camera);
+      const bodyHits = state.raycaster.intersectObjects([...state.bodyMeshes.values()], false);
+      if (bodyHits.length) {
+        const id = bodyHits[0].object.userData.particleIndex as number | undefined;
+        if (id !== undefined) select(id);
+        return;
+      }
+
+      // Point selection is a click-time O(N) projection pass, not a per-frame raycast
+      // over tens or hundreds of thousands of individual scene objects.
+      const positions = state.pointPositions;
+      const width = rect.width;
+      const height = rect.height;
+      const projected = new THREE.Vector3();
+      let bestId: number | null = null;
+      let bestDistance = 11 * 11;
+      for (let point = 0; point < state.pointSlots.length; point++) {
+        const offset = point * 3;
+        projected.set(positions[offset], positions[offset + 1], positions[offset + 2]).project(camera);
+        if (projected.z < -1 || projected.z > 1) continue;
+        const px = (projected.x * 0.5 + 0.5) * width;
+        const py = (-projected.y * 0.5 + 0.5) * height;
+        const dx = px - (event.clientX - rect.left);
+        const dy = py - (event.clientY - rect.top);
+        const distance = dx * dx + dy * dy;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          const slot = state.pointSlots[point];
+          bestId = simulationRef.current?.ledger.particles[slot]?.index ?? null;
+        }
+      }
+      if (bestId !== null) select(bestId);
+    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+    return () => {
+      cancelAnimationFrame(animationFrame);
+      resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      controls.dispose();
+      for (const mesh of state.bodyMeshes.values()) {
+        mesh.geometry.dispose();
+        (mesh.material as THREE.Material).dispose();
+      }
+      pointObject.geometry.dispose();
+      pointMaterial.dispose();
+      orbitGeometry.dispose();
+      (orbitLine.material as THREE.Material).dispose();
+      renderer.dispose();
+      host.current?.removeChild(renderer.domElement);
+      api.current = null;
+    };
+  // The scene is created once. Zustand actions and the simulation ref are stable.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [select, onCameraActions]);
+
+  useEffect(() => {
+    const state = api.current;
+    if (!state || !simulation) return;
+    for (const mesh of state.bodyMeshes.values()) {
+      state.scene.remove(mesh);
+      mesh.geometry.dispose();
+      (mesh.material as THREE.Material).dispose();
+    }
+    state.bodyMeshes.clear();
+
+    const particles = simulation.ledger.particles;
+    state.slotByIndex = particleSlotMap(particles);
+    state.parents = new Map();
+    state.children = new Map();
+    for (const link of simulation.ledger.interaction_ledger?.satellite_parent_links ?? []) {
+      for (const child of link.satellite_indices) {
+        state.parents.set(child, link.parent_index);
+        const siblings = state.children.get(link.parent_index) ?? [];
+        siblings.push(child);
+        state.children.set(link.parent_index, siblings);
+      }
+    }
+
+    const constants = simulation.ledger.resolved_definition?.celestial_constants
+      ?? simulation.ledger.celestial_constants ?? {};
+    const pointSlots: number[] = [];
+    const pointColors: number[] = [];
+    for (let slot = 0; slot < particles.length; slot++) {
+      const particle = particles[slot];
+      if (!bodyTypes.has(particle.type)) {
+        pointSlots.push(slot);
+        const color = colorFor(particle.type);
+        pointColors.push(color.r, color.g, color.b);
+        continue;
+      }
+      const radius = constants[particle.name]?.radius_m
+        ?? (particle.type === 'Star' ? 7e8 : particle.type === 'Planet' ? 6e6 : 1.7e6);
+      const baseRadius = Math.max(2e4, Math.min(5e7, radius * 0.035));
+      const color = colors[particle.type] ?? colors.Other;
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(baseRadius, 20, 12),
+        new THREE.MeshStandardMaterial({ color, roughness: 0.7, emissive: color, emissiveIntensity: particle.type === 'Star' ? 0.2 : 0.02 }),
+      );
+      mesh.userData.particleIndex = particle.index;
+      mesh.userData.particleSlot = slot;
+      state.scene.add(mesh);
+      state.bodyMeshes.set(particle.index, mesh);
+    }
+
+    state.pointSlots = Uint32Array.from(pointSlots);
+    state.pointPositions = new Float32Array(pointSlots.length * 3);
+    const geometry = new THREE.BufferGeometry();
+    const positionAttribute = new THREE.BufferAttribute(state.pointPositions, 3).setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('position', positionAttribute);
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(pointColors, 3));
+    state.pointObject.geometry.dispose();
+    state.pointObject.geometry = geometry;
+    state.pointAttribute = positionAttribute;
+    state.fit = true;
+    state.orbitLine.visible = false;
+  }, [simulation]);
+
+  useEffect(() => {
+    const state = api.current;
+    if (!state || !simulation) return;
+    let cancelled = false;
+    simulation.trajectory.frame(frame).then((data) => {
+      if (cancelled || api.current !== state) return;
+      const selectedSlot = selected === null ? undefined : state.slotByIndex.get(selected);
+      const originOffset = selectedSlot === undefined ? -1 : selectedSlot * 3;
+      const ox = originOffset >= 0 ? data[originOffset] : 0;
+      const oy = originOffset >= 0 ? data[originOffset + 1] : 0;
+      const oz = originOffset >= 0 ? data[originOffset + 2] : 0;
+
+      for (const [id, mesh] of state.bodyMeshes) {
+        const slot = state.slotByIndex.get(id);
+        if (slot === undefined) continue;
+        const offset = slot * 3;
+        mesh.position.set(data[offset] - ox, data[offset + 1] - oy, data[offset + 2] - oz);
+      }
+      for (let point = 0; point < state.pointSlots.length; point++) {
+        const sourceOffset = state.pointSlots[point] * 3;
+        const targetOffset = point * 3;
+        state.pointPositions[targetOffset] = data[sourceOffset] - ox;
+        state.pointPositions[targetOffset + 1] = data[sourceOffset + 1] - oy;
+        state.pointPositions[targetOffset + 2] = data[sourceOffset + 2] - oz;
+      }
+      state.pointAttribute.needsUpdate = true;
+      if (state.fit) {
+        const bounds = new THREE.Box3();
+        let focusedSlots: Set<number> | null = null;
+        if (selected !== null) {
+          focusedSlots = new Set<number>();
+          const visited = new Set<number>();
+          const visit = (id: number) => {
+            if (visited.has(id)) return;
+            visited.add(id);
+            const slot = state.slotByIndex.get(id);
+            if (slot !== undefined) focusedSlots!.add(slot);
+            for (const child of state.children.get(id) ?? []) visit(child);
+          };
+          visit(selected);
+        }
+        for (let point = 0; point < state.pointSlots.length; point++) {
+          const slot = state.pointSlots[point];
+          if (focusedSlots && !focusedSlots.has(slot)) continue;
+          const offset = point * 3;
+          bounds.expandByPoint(new THREE.Vector3(state.pointPositions[offset], state.pointPositions[offset + 1], state.pointPositions[offset + 2]));
+        }
+        for (const [id, mesh] of state.bodyMeshes) {
+          const slot = state.slotByIndex.get(id);
+          if (focusedSlots && (slot === undefined || !focusedSlots.has(slot))) continue;
+          bounds.expandByPoint(mesh.position);
+        }
+        if (bounds.isEmpty()) bounds.setFromCenterAndSize(new THREE.Vector3(), new THREE.Vector3(2e6, 2e6, 2e6));
+        const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+        const distance = Math.max(1e6, sphere.radius * 2.7);
+        const direction = new THREE.Vector3(0.8, 0.55, 1).normalize();
+        state.cameraGoal = sphere.center.clone().addScaledVector(direction, distance);
+        state.homePosition = state.cameraGoal.clone();
+        state.targetGoal = sphere.center.clone();
+        state.controls.minDistance = Math.max(1, distance * 1e-5);
+        state.controls.maxDistance = Math.max(distance * 100, 1e9);
+        state.fit = false;
+      }
+    }).catch((error: unknown) => {
+      if (!cancelled) console.error('Frame load failed', error);
+    });
+    return () => { cancelled = true; };
+  }, [simulation, frame, selected]);
+
+  useEffect(() => {
+    const state = api.current;
+    if (!state) return;
+    for (const [id, mesh] of state.bodyMeshes) {
+      const particle = simulation?.ledger.particles[state.slotByIndex.get(id) ?? -1];
+      const factor = particle?.type === 'Planet' || particle?.type === 'Moon' ? planetScale : 1;
+      mesh.scale.setScalar(factor);
+    }
+  }, [simulation, planetScale]);
+
+  const orbitFrame = playing ? -1 : frame;
+  useEffect(() => {
+    const state = api.current;
+    if (!state || !simulation || selected === null) {
+      if (state) state.orbitLine.visible = false;
+      return;
+    }
+    const selectedSlot = state.slotByIndex.get(selected);
+    if (selectedSlot === undefined) return;
+    const parentId = state.parents.get(selected);
+    const star = simulation.ledger.particles.find((particle) => particle.type === 'Star');
+    const referenceId = parentId ?? (star && star.index !== selected ? star.index : undefined);
+    const referenceSlot = referenceId === undefined ? undefined : state.slotByIndex.get(referenceId);
+
+    // TRJX v2 is frame-major. Reading one particle's orbit still requires reading
+    // the frame blocks, so bound the orbit window to ~48 MiB of source position data.
+    const desiredStart = Math.max(0, frame - history);
+    const desiredEnd = Math.min(simulation.trajectory.frameCount, frame + future + 1);
+    const desiredCount = Math.max(1, desiredEnd - desiredStart);
+    const maxOrbitFrames = Math.max(1, Math.floor((128 * 1024 * 1024) / Math.max(1, simulation.trajectory.sourceBytesPerFrame)));
+    const actualCount = Math.min(desiredCount, maxOrbitFrames);
+    const historyShare = history + future > 0 ? history / (history + future) : 0.5;
+    let actualStart = Math.max(desiredStart, frame - Math.floor((actualCount - 1) * historyShare));
+    let actualEnd = Math.min(desiredEnd, actualStart + actualCount);
+    if (actualEnd - actualStart < actualCount) actualStart = Math.max(desiredStart, actualEnd - actualCount);
+
+    let cancelled = false;
+    simulation.trajectory.particleRange(actualStart, actualEnd, selectedSlot, referenceSlot).then((pathData) => {
+      if (cancelled || api.current !== state) return;
+      return simulation.trajectory.frame(frame).then((currentData) => {
+        if (cancelled) return;
+        const hasReference = referenceSlot !== undefined;
+        const components = hasReference ? 6 : 3;
+        const selectedCurrentOffset = selectedSlot * 3;
+        const referenceCurrentOffset = hasReference ? referenceSlot * 3 : -1;
+        const selectedNowX = currentData[selectedCurrentOffset];
+        const selectedNowY = currentData[selectedCurrentOffset + 1];
+        const selectedNowZ = currentData[selectedCurrentOffset + 2];
+        const referenceNowX = referenceCurrentOffset >= 0 ? currentData[referenceCurrentOffset] : 0;
+        const referenceNowY = referenceCurrentOffset >= 0 ? currentData[referenceCurrentOffset + 1] : 0;
+        const referenceNowZ = referenceCurrentOffset >= 0 ? currentData[referenceCurrentOffset + 2] : 0;
+        const positions = new Float32Array((pathData.length / components) * 3);
+        for (let i = 0; i < pathData.length / components; i++) {
+          const sourceOffset = i * components;
+          const targetOffset = i * 3;
+          const referenceX = hasReference ? pathData[sourceOffset + 3] : 0;
+          const referenceY = hasReference ? pathData[sourceOffset + 4] : 0;
+          const referenceZ = hasReference ? pathData[sourceOffset + 5] : 0;
+          positions[targetOffset] = pathData[sourceOffset] - referenceX + referenceNowX - selectedNowX;
+          positions[targetOffset + 1] = pathData[sourceOffset + 1] - referenceY + referenceNowY - selectedNowY;
+          positions[targetOffset + 2] = pathData[sourceOffset + 2] - referenceZ + referenceNowZ - selectedNowZ;
+        }
+        const oldAttribute = state.orbitLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+        if (oldAttribute && oldAttribute.count === positions.length / 3) {
+          (oldAttribute.array as Float32Array).set(positions);
+          oldAttribute.needsUpdate = true;
+        } else {
+          state.orbitLine.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage));
+        }
+        state.orbitLine.geometry.setDrawRange(0, positions.length / 3);
+        state.orbitLine.geometry.computeBoundingSphere();
+        const particle = simulation.ledger.particles[selectedSlot];
+        (state.orbitLine.material as THREE.LineBasicMaterial).color.setHex(colors[particle.type] ?? colors.Other);
+        state.orbitLine.visible = positions.length >= 6;
+      });
+    }).catch((error: unknown) => {
+      if (!cancelled) console.error('Orbit load failed', error);
+    });
+    return () => { cancelled = true; };
+  }, [simulation, selected, orbitFrame, history, future]);
+
+  useEffect(() => {
+    if (api.current) api.current.fit = true;
+  }, [selected]);
+
+  return (
+    <div className="scene-wrap" ref={host}>
+      <div className="scene-hint">Drag to rotate · scroll to zoom · click a body or satellite point to focus · selected orbit only</div>
+    </div>
+  );
 }
