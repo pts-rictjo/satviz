@@ -5,6 +5,7 @@ import { useStore } from '../store';
 import type { Particle, Simulation } from '../types';
 
 export type CameraActions = { zoomIn: () => void; zoomOut: () => void; reset: () => void };
+export type RecordingActions = { start: () => boolean; stop: () => void };
 
 const colors: Record<string, number> = {
   Star: 0xffd58a,
@@ -17,11 +18,78 @@ const colors: Record<string, number> = {
 const bodyTypes = new Set(['Star', 'Planet', 'Moon']);
 const colorFor = (type: string) => new THREE.Color(colors[type] ?? colors.Other);
 
+const TEXTURE_REMOTE_BASE = 'https://phet.solarsystemscope.com/textures/download/';
+const TEXTURE_FILES: Record<string, string> = {
+  mercury: '2k_mercury.jpg', venus: '2k_venus_surface.jpg', earth: '2k_earth_daymap.jpg',
+  mars: '2k_mars.jpg', jupiter: '2k_jupiter.jpg', saturn: '2k_saturn.jpg',
+  uranus: '2k_uranus.jpg', neptune: '2k_neptune.jpg', moon: '2k_moon.jpg', sun: '2k_sun.jpg',
+};
+const TEXTURE_URLS = Object.fromEntries(Object.entries(TEXTURE_FILES).map(([key, file]) => [key, `/textures/${file}`])) as Record<string, string>;
+const TEXTURE_REMOTE_URLS = Object.fromEntries(Object.entries(TEXTURE_FILES).map(([key, file]) => [key, TEXTURE_REMOTE_BASE + file])) as Record<string, string>;
+
+function loadBodyTexture(key: string, onLoad: (texture: THREE.Texture) => void, onError: (error: unknown) => void): void {
+  // Prefer locally bundled assets. If they are absent, fall back to the openly
+  // licensed Solar System Scope CDN maps.
+  textureLoader.load(TEXTURE_URLS[key], onLoad, undefined, () => {
+    textureLoader.load(TEXTURE_REMOTE_URLS[key], onLoad, undefined, onError);
+  });
+}
+const textureLoader = new THREE.TextureLoader();
+textureLoader.setCrossOrigin('anonymous');
+const textureCache = new Map<string, THREE.Texture>();
+
+function textureKeyFor(particle: Particle): string | null {
+  const name = particle.name.trim().toLowerCase();
+  if (particle.type === 'Star') return name === 'sun' || name === 'sol' ? 'sun' : null;
+  if (particle.type === 'Moon') return name === 'moon' || name === 'luna' || name.includes('earth moon') ? 'moon' : null;
+  for (const key of ['mercury', 'venus', 'earth', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune']) {
+    if (name === key || name.startsWith(key + ' ')) return key;
+  }
+  return null;
+}
+
+// IAU WGCCRE 2015 approximate pole and prime-meridian models.
+// RA/Dec are ICRF/J2000 pole coordinates; W = W0 + Wdot * days from J2000.
+// Earth's simplified pole is intentionally approximate; high-accuracy Earth
+// orientation requires IERS Earth-orientation parameters.
+const IAU_ROTATION: Record<string, { ra: number; dec: number; w0: number; rate: number }> = {
+  sun:     { ra: 286.13, dec: 63.87, w0: 84.176, rate: 14.1844 },
+  mercury: { ra: 281.0103, dec: 61.4155, w0: 329.5988, rate: 6.1385108 },
+  venus:   { ra: 272.76, dec: 67.16, w0: 160.20, rate: -1.4813688 },
+  earth:   { ra: 0.0, dec: 90.0, w0: 190.147, rate: 360.9856235 },
+  mars:    { ra: 317.269202, dec: 54.432516, w0: 176.049863, rate: 350.891982443297 },
+  jupiter: { ra: 268.056595, dec: 64.495303, w0: 284.95, rate: 870.536 },
+  saturn:  { ra: 40.589, dec: 83.537, w0: 38.90, rate: 810.7939024 },
+  uranus:  { ra: 257.311, dec: -15.175, w0: 203.81, rate: -501.1600928 },
+  neptune: { ra: 299.36, dec: 43.46, w0: 249.978, rate: 541.1397757 },
+};
+const deg = Math.PI / 180;
+function bodyRotationQuaternion(key: string, daysFromJ2000: number, target = new THREE.Quaternion()): THREE.Quaternion {
+  const model = IAU_ROTATION[key];
+  if (!model) return target.identity();
+  const ra = model.ra * deg;
+  const dec = model.dec * deg;
+  const pole = new THREE.Vector3(Math.cos(dec) * Math.cos(ra), Math.cos(dec) * Math.sin(ra), Math.sin(dec)).normalize();
+  const poleAlignment = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), pole);
+  const meridian = ((model.w0 + model.rate * daysFromJ2000) % 360) * deg;
+  const spin = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -meridian);
+  return target.copy(poleAlignment).multiply(spin);
+}
+
+function epochDaysFromJ2000(startTimeUtc?: string | null): number {
+  if (!startTimeUtc) return 0;
+  const milliseconds = Date.parse(startTimeUtc);
+  if (!Number.isFinite(milliseconds)) return 0;
+  return (milliseconds - Date.UTC(2000, 0, 1, 12, 0, 0)) / 86_400_000;
+}
+
+
 type SceneApi = {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   renderer: THREE.WebGLRenderer;
   controls: OrbitControls;
+  sunLight: THREE.PointLight;
   bodyMeshes: Map<number, THREE.Mesh>;
   pointSlots: Uint32Array;
   pointObject: THREE.Points;
@@ -127,7 +195,7 @@ function fitScene(state: SceneApi, selected: number | null, heliocentricOverview
   state.fit = false;
 }
 
-export default function Scene({ onCameraActions }: { onCameraActions?: (actions: CameraActions) => void }) {
+export default function Scene({ onCameraActions, onRecordingActions }: { onCameraActions?: (actions: CameraActions) => void; onRecordingActions?: (actions: RecordingActions) => void }) {
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<SceneApi | null>(null);
   const simulation = useStore((state) => state.simulation);
@@ -139,6 +207,8 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
   const moonScale = useStore((state) => state.moonScale);
   const satelliteScale = useStore((state) => state.satelliteScale);
   const distanceScaleMode = useStore((state) => state.distanceScaleMode);
+  const texturesEnabled = useStore((state) => state.texturesEnabled);
+  const orientationEnabled = useStore((state) => state.orientationEnabled);
   const history = useStore((state) => state.historyFrames);
   const future = useStore((state) => state.futureFrames);
   const playing = useStore((state) => state.playing);
@@ -157,7 +227,10 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     scene.add(new THREE.AmbientLight(0xffffff, 1.4));
-    scene.add(new THREE.PointLight(0xffffff, 2));
+    // Keep the solar light in the scene API so it can follow the Sun's
+    // rendered (origin-relative / projected) position on each frame.
+    const sunLight = new THREE.PointLight(0xffffff, 2);
+    scene.add(sunLight);
 
     const emptyGeometry = new THREE.BufferGeometry();
     emptyGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
@@ -187,6 +260,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
       camera,
       renderer,
       controls,
+      sunLight,
       bodyMeshes: new Map(),
       pointSlots: new Uint32Array(0),
       pointObject,
@@ -229,6 +303,52 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
           current.cameraGoal = current.homePosition.clone();
           current.targetGoal = current.homeTarget?.clone() ?? new THREE.Vector3(0, 0, 0);
         } else current.fit = true;
+      },
+    });
+
+    let activeRecorder: MediaRecorder | null = null;
+    let activeStream: MediaStream | null = null;
+    let recordingChunks: BlobPart[] = [];
+    onRecordingActions?.({
+      start: () => {
+        if (activeRecorder?.state === 'recording') return false;
+        const canvas = renderer.domElement as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream };
+        if (!canvas.captureStream || typeof MediaRecorder === 'undefined') return false;
+        try {
+          activeStream = canvas.captureStream(30);
+          const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
+          activeRecorder = new MediaRecorder(activeStream, mimeType ? { mimeType } : undefined);
+          recordingChunks = [];
+          activeRecorder.ondataavailable = (event) => { if (event.data.size > 0) recordingChunks.push(event.data); };
+          activeRecorder.onstop = () => {
+            const blob = new Blob(recordingChunks, { type: activeRecorder?.mimeType || 'video/webm' });
+            activeStream?.getTracks().forEach((track) => track.stop());
+            activeStream = null;
+            activeRecorder = null;
+            recordingChunks = [];
+            if (blob.size > 0) {
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement('a');
+              link.href = url;
+              link.download = `satviz-recording-${new Date().toISOString().replace(/[:.]/g, '-')}.webm`;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+            }
+          };
+          activeRecorder.start(250);
+          return true;
+        } catch (error) {
+          console.error('Could not start video recording', error);
+          activeStream?.getTracks().forEach((track) => track.stop());
+          activeStream = null;
+          activeRecorder = null;
+          return false;
+        }
+      },
+      stop: () => {
+        if (activeRecorder && activeRecorder.state !== 'inactive') activeRecorder.stop();
       },
     });
 
@@ -320,6 +440,8 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
     return () => {
+      if (activeRecorder && activeRecorder.state !== 'inactive') activeRecorder.stop();
+      else activeStream?.getTracks().forEach((track) => track.stop());
       cancelAnimationFrame(animationFrame);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
@@ -329,6 +451,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
         mesh.geometry.dispose();
         (mesh.material as THREE.Material).dispose();
       }
+      state.bodyMeshes.clear();
       pointObject.geometry.dispose();
       pointMaterial.dispose();
       (orbitLine.material as THREE.Material).dispose();
@@ -339,7 +462,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     };
   // The scene is created once. Zustand actions and the simulation ref are stable.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [select, onCameraActions]);
+  }, [select, onCameraActions, onRecordingActions]);
 
   useEffect(() => {
     const state = api.current;
@@ -413,6 +536,44 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
     state.orbitLine.visible = false;
   }, [simulation]);
 
+
+  useEffect(() => {
+    const state = api.current;
+    if (!state || !simulation) return;
+    for (const [id, mesh] of state.bodyMeshes) {
+      const particle = simulation.ledger.particles[state.slotByIndex.get(id) ?? -1];
+      const key = particle ? textureKeyFor(particle) : null;
+      const material = mesh.material as THREE.MeshStandardMaterial;
+      if (!texturesEnabled || !key || !TEXTURE_URLS[key]) {
+        material.map = null;
+        material.color.setHex(colors[particle?.type ?? 'Other'] ?? colors.Other);
+        material.needsUpdate = true;
+        continue;
+      }
+      const cached = textureCache.get(key);
+      if (cached) {
+        material.map = cached;
+        material.color.setHex(0xffffff);
+        material.needsUpdate = true;
+      } else {
+        loadBodyTexture(key, (texture) => {
+          texture.colorSpace = THREE.SRGBColorSpace;
+          texture.anisotropy = Math.min(8, state.renderer.capabilities.getMaxAnisotropy());
+          textureCache.set(key, texture);
+          const liveMesh = state.bodyMeshes.get(id);
+          if (liveMesh && useStore.getState().texturesEnabled) {
+            const liveMaterial = liveMesh.material as THREE.MeshStandardMaterial;
+            liveMaterial.map = texture;
+            liveMaterial.color.setHex(0xffffff);
+            liveMaterial.needsUpdate = true;
+          }
+        }, (error) => {
+          console.warn(`Texture unavailable for ${key}; retaining procedural body material.`, error);
+        });
+      }
+    }
+  }, [simulation, texturesEnabled]);
+
   useEffect(() => {
     const state = api.current;
     if (!state || !simulation) return;
@@ -429,16 +590,17 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
       const sunZ = sunOffset >= 0 ? data[sunOffset + 2] : 0;
       const au = astronomicalUnitInPositionUnits(simulation.ledger.units?.position ?? simulation.meta.position_unit);
       const selectedOffset = selectedSlot === undefined ? -1 : selectedSlot * 3;
-      const selectedX = selectedOffset >= 0 ? data[selectedOffset] : sunX;
-      const selectedY = selectedOffset >= 0 ? data[selectedOffset + 1] : sunY;
-      const selectedZ = selectedOffset >= 0 ? data[selectedOffset + 2] : sunZ;
-      // Logarithmic mode is a genuinely heliocentric display projection: keep
-      // the Sun at the origin and never translate the system to the selection.
-      // Linear mode retains the traditional selected-object local origin.
-      // Reuse one scratch vector to avoid per-particle garbage at 100k+.
+      // Use a nearby origin before converting to GPU float32 attributes. When
+      // nothing is selected, the Sun is the natural origin for a Solar System view.
+      const originOffset = selectedOffset >= 0 ? selectedOffset : (sunSlot !== undefined ? sunSlot * 3 : -1);
+      const originX = originOffset >= 0 ? data[originOffset] : 0;
+      const originY = originOffset >= 0 ? data[originOffset + 1] : 0;
+      const originZ = originOffset >= 0 ? data[originOffset + 2] : 0;
+      // Logarithmic mode is heliocentric; linear mode is local-origin-relative.
+      // Both subtract in JS float64 before coordinates reach the GPU.
       const mappedScratch = new THREE.Vector3();
       const mapPosition = (x: number, y: number, z: number) => {
-        if (!useLogDistance) return mappedScratch.set(x - (selectedOffset >= 0 ? selectedX : 0), y - (selectedOffset >= 0 ? selectedY : 0), z - (selectedOffset >= 0 ? selectedZ : 0));
+        if (!useLogDistance) return mappedScratch.set(x - originX, y - originY, z - originZ);
         return logDistanceVector(x - sunX, y - sunY, z - sunZ, au, mappedScratch);
       };
 
@@ -448,6 +610,19 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
         const offset = slot * 3;
         const mapped = mapPosition(data[offset], data[offset + 1], data[offset + 2]);
         mesh.position.copy(mapped);
+      }
+      if (sunSlot !== undefined) {
+        const sunMesh = state.bodyMeshes.get(sunParticle!.index);
+        if (sunMesh) state.sunLight.position.copy(sunMesh.position);
+      }
+      const epochDays = epochDaysFromJ2000(simulation.meta.start_time_utc);
+      const elapsedDays = frame * simulation.trajectory.dt / 86400;
+      for (const [id, mesh] of state.bodyMeshes) {
+        const particle = simulation.ledger.particles[state.slotByIndex.get(id) ?? -1];
+        const key = particle ? textureKeyFor(particle) : null;
+        if (orientationEnabled && key && IAU_ROTATION[key]) {
+          mesh.quaternion.copy(bodyRotationQuaternion(key, epochDays + elapsedDays));
+        } else mesh.quaternion.identity();
       }
       for (let point = 0; point < state.pointSlots.length; point++) {
         const sourceOffset = state.pointSlots[point] * 3;
@@ -464,7 +639,7 @@ export default function Scene({ onCameraActions }: { onCameraActions?: (actions:
       if (!cancelled) console.error('Frame load failed', error);
     });
     return () => { cancelled = true; };
-  }, [simulation, frame, selected, distanceScaleMode]);
+  }, [simulation, frame, selected, distanceScaleMode, orientationEnabled]);
 
   useEffect(() => {
     const state = api.current;
