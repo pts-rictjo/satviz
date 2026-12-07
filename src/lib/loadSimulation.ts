@@ -61,8 +61,8 @@ export class ChunkedTrajectoryReader implements Trajectory {
       const pending = this.pending.get(message.requestId);
       if (!pending) return;
       this.pending.delete(message.requestId);
-      if (message.kind === 'chunk') pending.resolve(new Float32Array(message.positions));
-      else pending.resolve(new Float32Array(message.positions));
+      const asFloat64 = message.kind === 'chunk' ? message.float64 === true : message.float64 === true;
+      pending.resolve(asFloat64 ? new Float64Array(message.positions) : new Float32Array(message.positions));
     };
     worker.onerror = (event) => {
       const error = new Error(event.message || 'Trajectory worker failed');
@@ -194,6 +194,10 @@ export async function loadSimulation(trj: File | string, metaFile: File, ledgerF
   if (ledger.particles.length !== trajectory.particleCount) {
     trajectory.dispose();
     throw new Error('Ledger and trajectory particle counts differ');
+  }
+  if (meta.dt_frame_seconds != null && Math.abs(meta.dt_frame_seconds - trajectory.dt) > Math.max(1e-12, trajectory.dt * 1e-9)) {
+    trajectory.dispose();
+    throw new Error(`Metadata dt_frame_seconds (${meta.dt_frame_seconds}) does not match binary dt (${trajectory.dt})`);
   }
   return { meta, ledger, trajectory };
 }

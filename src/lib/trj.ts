@@ -25,6 +25,7 @@ export function parseTrj(buffer: ArrayBuffer, meta: Meta): Trajectory {
   if (meta.particle_count != null && meta.particle_count !== n) throw new Error("Particle count differs from metadata");
   if (meta.frame_count != null && meta.frame_count !== nt) throw new Error("Frame count differs from metadata");
   if (meta.format_version != null && meta.format_version !== version) throw new Error("Metadata and binary TRJX versions differ");
+  if (meta.dt_frame_seconds != null && Math.abs(meta.dt_frame_seconds - dt) > Math.max(1e-12, dt * 1e-9)) throw new Error("Metadata dt_frame_seconds does not match binary dt");
 
   const float64 = version >= 3 && !!(flags & FLAG_FLOAT64);
   const itemSize = float64 ? 8 : 4;

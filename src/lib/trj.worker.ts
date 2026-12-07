@@ -25,7 +25,9 @@ async function readSlice(start: number, end: number): Promise<ArrayBuffer> {
   if (file) return file.slice(start, end).arrayBuffer();
   const response = await fetch(url!, { headers: { Range: `bytes=${start}-${end - 1}` } });
   if (response.status !== 206) throw new Error(`Server did not honour HTTP byte-range requests (expected 206, got ${response.status})`);
-  return response.arrayBuffer();
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength !== end - start) throw new Error(`Range read returned ${buffer.byteLength} bytes, expected ${end - start}`);
+  return buffer;
 }
 
 function readFloat(view: DataView, offset: number): number {
@@ -41,6 +43,7 @@ async function initialise(message: Init): Promise<void> {
     const response = await fetch(url!, { method: 'HEAD' });
     if (!response.ok) throw new Error(`Cannot inspect trajectory: HTTP ${response.status}`);
     fileSize = Number(response.headers.get('content-length') || 0);
+    if (!Number.isFinite(fileSize) || fileSize <= 0) throw new Error('Server did not report a usable Content-Length for the trajectory');
   }
   const buffer = await readSlice(0, 28);
   if (buffer.byteLength !== 28) throw new Error('Trajectory header is incomplete');
@@ -82,6 +85,11 @@ async function readFrames(message: Read): Promise<void> {
   if (!initialized) throw new Error('Worker is not initialised');
   const start = Math.max(0, Math.min(nt, message.start));
   const end = Math.max(start, Math.min(nt, message.end));
+  if (end === start) {
+    const empty = float64 ? new Float64Array(0) : new Float32Array(0);
+    scope.postMessage({ kind: 'chunk', requestId: message.requestId, start, end, positions: empty.buffer, float64 }, [empty.buffer]);
+    return;
+  }
   const raw = await readSlice(header + start * stride, header + end * stride);
   const count = end - start;
   const positions = float64 ? new Float64Array(count * n * 3) : new Float32Array(count * n * 3);
@@ -101,6 +109,11 @@ async function readParticleRange(message: ParticleRange): Promise<void> {
   const start = Math.max(0, Math.min(nt, message.start));
   const end = Math.max(start, Math.min(nt, message.end));
   const components = message.referenceIndex === undefined ? 3 : 6;
+  if (end === start) {
+    const empty = float64 ? new Float64Array(0) : new Float32Array(0);
+    scope.postMessage({ kind: 'particle-range', requestId: message.requestId, positions: empty.buffer, float64 }, [empty.buffer]);
+    return;
+  }
   const output = float64 ? new Float64Array((end - start) * components) : new Float32Array((end - start) * components);
   const bytesPerFrame = Math.max(1, stride);
   const framesPerRead = Math.max(1, Math.min(32, Math.floor((16 * 1024 * 1024) / bytesPerFrame)));
