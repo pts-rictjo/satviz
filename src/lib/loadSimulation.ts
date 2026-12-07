@@ -1,15 +1,15 @@
-import type { Ledger, Meta, Simulation, Trajectory } from '../types';
+import type { FrameArray, Ledger, Meta, Simulation, Trajectory } from '../types';
 
 type WorkerReply =
-  | { kind: 'chunk'; requestId: number; start: number; end: number; positions: ArrayBuffer }
-  | { kind: 'particle-range'; requestId: number; positions: ArrayBuffer }
+  | { kind: 'chunk'; requestId: number; start: number; end: number; positions: ArrayBuffer; float64?: boolean }
+  | { kind: 'particle-range'; requestId: number; positions: ArrayBuffer; float64?: boolean }
   | { kind: 'error'; requestId?: number; message: string };
-type WorkerInfo = { nt: number; n: number; dt: number; hasVelocities: boolean; hasMasses: boolean; bytesPerFrame: number };
+type WorkerInfo = { nt: number; n: number; dt: number; version: number; float64: boolean; hasVelocities: boolean; hasMasses: boolean; bytesPerFrame: number };
 
-type Pending = { resolve: (value: Float32Array) => void; reject: (error: Error) => void };
+type Pending = { resolve: (value: FrameArray) => void; reject: (error: Error) => void };
 
 /**
- * Memory-bounded TRJX v2 reader. Chunk size scales inversely with particle count,
+ * Memory-bounded TRJX v2/v3 reader. Float64 v3 coordinates stay Float64 on the CPU;
  * and the LRU cache is limited by bytes rather than a fixed number of chunks.
  */
 export class ChunkedTrajectoryReader implements Trajectory {
@@ -19,14 +19,16 @@ export class ChunkedTrajectoryReader implements Trajectory {
   readonly hasVelocities: boolean;
   readonly hasMasses: boolean;
   readonly sourceBytesPerFrame: number;
+  readonly version: number;
+  readonly float64: boolean;
 
   private readonly worker: Worker;
   private readonly chunkSize: number;
   private readonly maxCacheBytes = 96 * 1024 * 1024;
   private readonly maxRangeBytes = 64 * 1024 * 1024;
-  private readonly cache = new Map<number, Float32Array>();
+  private readonly cache = new Map<number, FrameArray>();
   private readonly pending = new Map<number, Pending>();
-  private readonly loadingChunks = new Map<number, Promise<Float32Array>>();
+  private readonly loadingChunks = new Map<number, Promise<FrameArray>>();
   private nextId = 1;
   private cacheBytes = 0;
   private disposed = false;
@@ -39,6 +41,8 @@ export class ChunkedTrajectoryReader implements Trajectory {
     this.hasVelocities = info.hasVelocities;
     this.hasMasses = info.hasMasses;
     this.sourceBytesPerFrame = info.bytesPerFrame;
+    this.version = info.version;
+    this.float64 = info.float64;
     const targetChunkBytes = 16 * 1024 * 1024;
     this.chunkSize = Math.max(1, Math.min(128, Math.floor(targetChunkBytes / Math.max(1, this.sourceBytesPerFrame))));
 
@@ -95,17 +99,17 @@ export class ChunkedTrajectoryReader implements Trajectory {
     }
   }
 
-  private request(kind: 'read' | 'particle-range', args: Record<string, number>): Promise<Float32Array> {
+  private request(kind: 'read' | 'particle-range', args: Record<string, number>): Promise<FrameArray> {
     if (this.disposed) return Promise.reject(new Error('Trajectory reader has been disposed'));
     const requestId = this.nextId++;
-    const promise = new Promise<Float32Array>((resolve, reject) => {
+    const promise = new Promise<FrameArray>((resolve, reject) => {
       this.pending.set(requestId, { resolve, reject });
       this.worker.postMessage({ kind, ...args, requestId });
     });
     return promise;
   }
 
-  private async loadChunk(chunk: number): Promise<Float32Array> {
+  private async loadChunk(chunk: number): Promise<FrameArray> {
     const cached = this.cache.get(chunk);
     if (cached) {
       this.cache.delete(chunk);
@@ -134,7 +138,7 @@ export class ChunkedTrajectoryReader implements Trajectory {
     return loading;
   }
 
-  async frame(index: number): Promise<Float32Array> {
+  async frame(index: number): Promise<FrameArray> {
     if (!Number.isInteger(index) || index < 0 || index >= this.frameCount) throw new RangeError(`Frame ${index} is outside 0..${this.frameCount - 1}`);
     const chunk = Math.floor(index / this.chunkSize);
     const start = chunk * this.chunkSize;
@@ -143,7 +147,7 @@ export class ChunkedTrajectoryReader implements Trajectory {
     return data.subarray(offset, offset + this.particleCount * 3);
   }
 
-  async particleRange(start: number, end: number, particleIndex: number, referenceIndex?: number): Promise<Float32Array> {
+  async particleRange(start: number, end: number, particleIndex: number, referenceIndex?: number): Promise<FrameArray> {
     const safeStart = Math.max(0, Math.min(this.frameCount, Math.floor(start)));
     const safeEnd = Math.max(safeStart, Math.min(this.frameCount, Math.floor(end)));
     if (!Number.isInteger(particleIndex) || particleIndex < 0 || particleIndex >= this.particleCount) throw new RangeError('Particle index is outside the trajectory');
@@ -151,14 +155,14 @@ export class ChunkedTrajectoryReader implements Trajectory {
     return this.request('particle-range', { start: safeStart, end: safeEnd, particleIndex, ...(referenceIndex === undefined ? {} : { referenceIndex }) });
   }
 
-  async range(start: number, end: number): Promise<Float32Array> {
+  async range(start: number, end: number): Promise<FrameArray> {
     const safeStart = Math.max(0, Math.min(this.frameCount, Math.floor(start)));
     const safeEnd = Math.max(safeStart, Math.min(this.frameCount, Math.floor(end)));
-    const bytes = (safeEnd - safeStart) * this.particleCount * 3 * Float32Array.BYTES_PER_ELEMENT;
+    const bytes = (safeEnd - safeStart) * this.particleCount * 3 * (this.float64 ? Float64Array.BYTES_PER_ELEMENT : Float32Array.BYTES_PER_ELEMENT);
     if (bytes > this.maxRangeBytes) {
       throw new Error(`Requested trajectory range is ${(bytes / 1024 / 1024).toFixed(1)} MB; use particleRange() or request a shorter interval (limit ${this.maxRangeBytes / 1024 / 1024} MB).`);
     }
-    const output = new Float32Array((safeEnd - safeStart) * this.particleCount * 3);
+    const output = this.float64 ? new Float64Array((safeEnd - safeStart) * this.particleCount * 3) : new Float32Array((safeEnd - safeStart) * this.particleCount * 3);
     for (let frame = safeStart; frame < safeEnd; frame++) {
       output.set(await this.frame(frame), (frame - safeStart) * this.particleCount * 3);
     }
