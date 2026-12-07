@@ -1,6 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from "react";
-import {Activity,Atom,ChevronRight,ChevronLeft,FileUp,Pause,Play,Search,SkipBack,SkipForward,Orbit,Info,AlertCircle,ZoomIn,ZoomOut,RotateCcw} from "lucide-react";
-import Scene,{type CameraActions} from "./components/Scene";
+import {Activity,Atom,ChevronRight,ChevronLeft,FileUp,Pause,Play,Search,SkipBack,SkipForward,Orbit,Info,AlertCircle,ZoomIn,ZoomOut,RotateCcw,Circle,Square,Video} from "lucide-react";
+import Scene,{type CameraActions, type RecordingActions} from "./components/Scene";
 import {loadSimulation} from "./lib/loadSimulation";
 import {useStore, SCALE_PRESETS, type ScalePresetId} from "./store";
 import type {Particle} from "./types";
@@ -20,9 +20,9 @@ const sliderToScale = (position: number, min = BODY_SCALE_MIN, max = BODY_SCALE_
 const formatScale = (scale: number) => scale >= 10 ? scale.toFixed(1) : scale >= 1 ? scale.toFixed(2) : scale.toPrecision(2);
 export default function App(){
  const [trj,setTrj]=useState<File|null>(null),[meta,setMeta]=useState<File|null>(null),[ledger,setLedger]=useState<File|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[query,setQuery]=useState("");
- const [controlsOpen,setControlsOpen]=useState(false),[cameraActions,setCameraActions]=useState<CameraActions|null>(null),[listScrollTop,setListScrollTop]=useState(0);
+ const [controlsOpen,setControlsOpen]=useState(false),[cameraActions,setCameraActions]=useState<CameraActions|null>(null),[recordingActions,setRecordingActions]=useState<RecordingActions|null>(null),[recording,setRecording]=useState(false),[listScrollTop,setListScrollTop]=useState(0);
  const [sourceMode,setSourceMode]=useState<"browser"|"server">("browser"),[serverRuns,setServerRuns]=useState<Array<{name:string;meta:string;ledger:string}>>([]),[serverRun,setServerRun]=useState("");
- const sim=useStore(s=>s.simulation),setSim=useStore(s=>s.setSimulation),starScale=useStore(s=>s.starScale),setStarScale=useStore(s=>s.setStarScale),planetScale=useStore(s=>s.planetScale),setPlanetScale=useStore(s=>s.setPlanetScale),moonScale=useStore(s=>s.moonScale),setMoonScale=useStore(s=>s.setMoonScale),satelliteScale=useStore(s=>s.satelliteScale),setSatelliteScale=useStore(s=>s.setSatelliteScale),activePreset=useStore(s=>s.activePreset),setActivePreset=useStore(s=>s.setActivePreset),resetActivePreset=useStore(s=>s.resetActivePreset),distanceScaleMode=useStore(s=>s.distanceScaleMode),setDistanceScaleMode=useStore(s=>s.setDistanceScaleMode),historyFrames=useStore(s=>s.historyFrames),setHistoryFrames=useStore(s=>s.setHistoryFrames),futureFrames=useStore(s=>s.futureFrames),setFutureFrames=useStore(s=>s.setFutureFrames),frame=useStore(s=>s.frame),setFrame=useStore(s=>s.setFrame),selected=useStore(s=>s.selected),select=useStore(s=>s.select),playing=useStore(s=>s.playing),setPlaying=useStore(s=>s.setPlaying),speed=useStore(s=>s.speed),setSpeed=useStore(s=>s.setSpeed);
+ const sim=useStore(s=>s.simulation),setSim=useStore(s=>s.setSimulation),starScale=useStore(s=>s.starScale),setStarScale=useStore(s=>s.setStarScale),planetScale=useStore(s=>s.planetScale),setPlanetScale=useStore(s=>s.setPlanetScale),moonScale=useStore(s=>s.moonScale),setMoonScale=useStore(s=>s.setMoonScale),satelliteScale=useStore(s=>s.satelliteScale),setSatelliteScale=useStore(s=>s.setSatelliteScale),activePreset=useStore(s=>s.activePreset),setActivePreset=useStore(s=>s.setActivePreset),resetActivePreset=useStore(s=>s.resetActivePreset),distanceScaleMode=useStore(s=>s.distanceScaleMode),setDistanceScaleMode=useStore(s=>s.setDistanceScaleMode),texturesEnabled=useStore(s=>s.texturesEnabled),setTexturesEnabled=useStore(s=>s.setTexturesEnabled),orientationEnabled=useStore(s=>s.orientationEnabled),setOrientationEnabled=useStore(s=>s.setOrientationEnabled),historyFrames=useStore(s=>s.historyFrames),setHistoryFrames=useStore(s=>s.setHistoryFrames),futureFrames=useStore(s=>s.futureFrames),setFutureFrames=useStore(s=>s.setFutureFrames),frame=useStore(s=>s.frame),setFrame=useStore(s=>s.setFrame),selected=useStore(s=>s.selected),select=useStore(s=>s.select),playing=useStore(s=>s.playing),setPlaying=useStore(s=>s.setPlaying),speed=useStore(s=>s.speed),setSpeed=useStore(s=>s.setSpeed);
  const inputTrj=useRef<HTMLInputElement>(null),inputMeta=useRef<HTMLInputElement>(null),inputLedger=useRef<HTMLInputElement>(null);
  const particles=sim?.ledger.particles??[];
  const hasStar=particles.some(p=>p.type==="Star");
@@ -69,9 +69,12 @@ export default function App(){
  }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}}
 
  useEffect(()=>{if(!playing||!sim)return;const id=window.setInterval(()=>{const f=useStore.getState().frame;if(f>=sim.trajectory.frameCount-1){setPlaying(false);return;}setFrame(Math.min(sim.trajectory.frameCount-1,f+Math.max(1,Math.round(speed))));},80);return()=>clearInterval(id);},[playing,sim,speed,setFrame,setPlaying]);
+ useEffect(()=>{if(recording&&sim&&frame>=sim.trajectory.frameCount-1){recordingActions?.stop();setRecording(false);setPlaying(false);}},[recording,sim,frame,recordingActions,setPlaying]);
+ const startRecording=()=>{if(!sim||recording)return;const started=recordingActions?.start()??false;if(started){setRecording(true);setPlaying(true);}else setError("Video recording is not supported by this browser or graphics context.");};
+ const stopRecording=()=>{recordingActions?.stop();setRecording(false);setPlaying(false);};
  const choose=(p:Particle)=>select(p.index);
  return <main className="app-shell">
-  <header className="topbar"><div className="brand"><div className="brand-mark"><Atom size={21}/></div><div><strong>SATELLITIC</strong><span>TRAJECTORY EXPLORER</span></div></div><div className="top-status"><span className="status-dot"/>{sim?"SIMULATION LOADED":"AWAITING DATA"}<span className="version">v0.3.8 · MAIN SIMULATOR</span></div></header>
+  <header className="topbar"><div className="brand"><div className="brand-mark"><Atom size={21}/></div><div><strong>SATELLITIC</strong><span>TRAJECTORY EXPLORER</span></div></div><div className="top-status"><span className="status-dot"/>{sim?"SIMULATION LOADED":"AWAITING DATA"}<span className="version">v0.4.0 · MAIN SIMULATOR</span></div></header>
   <div className="workspace">
    <aside className="sidebar">
     <section className="panel-section"><div className="section-title"><span>DATA SOURCE</span><span className="step-tag">01 / LOAD</span></div>
@@ -103,7 +106,7 @@ export default function App(){
     </section>
    </aside>
    <section className="viewport"><div className="viewport-head"><div><div className="eyebrow">LIVE SIMULATION VIEW</div><h1>{current?.name??"Solar system"} <span>{current?" / FOCUSED OBJECT":" / OVERVIEW"}</span></h1></div><div className="view-chip"><Orbit size={14}/> 3D ORBITAL SPACE</div></div>
-    <Scene onCameraActions={setCameraActions}/>
+    <Scene onCameraActions={setCameraActions} onRecordingActions={setRecordingActions}/>
     <div className={`view-drawer ${controlsOpen?"open":""}`}>
      <button className="drawer-toggle" onClick={()=>setControlsOpen(v=>!v)} aria-label={controlsOpen?"Collapse view controls":"Expand view controls"} title={controlsOpen?"Collapse controls":"View and rendering controls"}>{controlsOpen?<ChevronRight size={19}/>:<ChevronLeft size={19}/>}</button>
      <div className="drawer-content"><div className="drawer-heading"><span>VIEW & RENDERING</span><small>SCENE CONTROLS</small></div>
@@ -117,6 +120,10 @@ export default function App(){
        <button type="button" disabled={!hasStar} className={distanceScaleMode==="logarithmic"?"active":""} aria-pressed={distanceScaleMode==="logarithmic"} onClick={()=>setDistanceScaleMode("logarithmic")}>LOGARITHMIC</button>
       </div>
       <div className="preset-caption">{distanceScaleMode==="logarithmic"?(hasStar?"Sun-centred logarithmic distances. 1 AU remains 1 AU; outer-system distances are compressed. Orbital geometry is visually distorted.":"Logarithmic mode requires a Star object in the loaded simulation."):"True linear distances. Use for geometrically proportional local views."}</div>
+      <div className="scale-group-heading">PLANETARY APPEARANCE <small>OPTIONAL TEXTURES</small></div>
+      <label className="render-toggle"><input type="checkbox" checked={texturesEnabled} onChange={e=>setTexturesEnabled(e.target.checked)}/><span>PLANETARY TEXTURES</span><small>Loads 2K maps from Solar System Scope; internet required</small></label>
+      <label className="render-toggle"><input type="checkbox" checked={orientationEnabled} onChange={e=>setOrientationEnabled(e.target.checked)}/><span>IAU AXIAL ORIENTATION & ROTATION</span><small>IAU WGCCRE pole and meridian models; assumes simulation XYZ is ICRF/J2000</small></label>
+      <div className="preset-caption">If start_time_utc is absent, rotation uses J2000.0 as the assumed frame-zero epoch. Earth's pole model is simplified; lunar spin is not yet modelled.</div>
       <div className="scale-group-heading">CELESTIAL BODY SCALE <small>INDEPENDENT · LOGARITHMIC · UP TO 1000×</small></div>
       <label className="drawer-slider">STARS <b>{formatScale(starScale)}×</b><input aria-label="Star size scale" type="range" min="0" max={BODY_SCALE_STEPS} step="1" value={scaleToSlider(starScale)} onChange={e=>setStarScale(sliderToScale(Number(e.target.value)))}/></label>
       <label className="drawer-slider">PLANETS <b>{formatScale(planetScale)}×</b><input aria-label="Planet size scale" type="range" min="0" max={BODY_SCALE_STEPS} step="1" value={scaleToSlider(planetScale)} onChange={e=>setPlanetScale(sliderToScale(Number(e.target.value)))}/></label>
@@ -128,8 +135,8 @@ export default function App(){
     </div>
     <div className="scene-legend"><span><i className="legend-star"/> STAR</span><span><i className="legend-planet"/> PLANET</span><span><i className="legend-moon"/> MOON</span><span><i className="legend-sat"/> SATELLITE</span></div>
     <div className="timeline"><div className="timeline-top"><div className="time-label"><Activity size={15}/> TEMPORAL CONTROL <span>{sim?`FRAME ${String(frame+1).padStart(5,"0")} / ${sim.trajectory.frameCount}`:"NO DATA"}</span></div><div className="time-value">{sim?`${(frame*sim.trajectory.dt).toExponential(3)} s`:"— s"}</div></div>
-     <input className="range" type="range" min={0} max={Math.max(1,(sim?.trajectory.frameCount??1)-1)} value={frame} disabled={!sim} onChange={e=>setFrame(Number(e.target.value))}/>
-     <div className="timeline-controls"><div className="transport"><button title="First frame" onClick={()=>setFrame(0)} disabled={!sim}><SkipBack size={16}/></button><button className="play-button" title="Play/pause" onClick={()=>setPlaying(!playing)} disabled={!sim}>{playing?<Pause size={17}/>:<Play size={17}/>}</button><button title="Next frame" onClick={()=>setFrame(Math.min((sim?.trajectory.frameCount??1)-1,frame+1))} disabled={!sim}><SkipForward size={16}/></button></div><div className="speed-control"><span>PLAYBACK</span><select value={speed} onChange={e=>setSpeed(Number(e.target.value))}><option value={1}>1×</option><option value={2}>2×</option><option value={5}>5×</option><option value={10}>10×</option><option value={25}>25×</option></select></div><div className="frame-info">{sim?`${sim.trajectory.particleCount} bodies · Δt ${sim.trajectory.dt}s`:"Waiting for trajectory"}</div></div>
+     <input className="range" type="range" min={0} max={Math.max(1,(sim?.trajectory.frameCount??1)-1)} value={frame} disabled={!sim||recording} onChange={e=>setFrame(Number(e.target.value))}/>
+     <div className="timeline-controls"><div className="transport"><button title="First frame" onClick={()=>setFrame(0)} disabled={!sim||recording}><SkipBack size={16}/></button><button className="play-button" title="Play/pause" onClick={()=>setPlaying(!playing)} disabled={!sim||recording}>{playing?<Pause size={17}/>:<Play size={17}/>}</button><button title="Next frame" onClick={()=>setFrame(Math.min((sim?.trajectory.frameCount??1)-1,frame+1))} disabled={!sim||recording}><SkipForward size={16}/></button></div><div className="record-controls">{recording?<button className="record-button recording" title="Stop recording and save WebM" onClick={stopRecording}><Square size={13}/> STOP</button>:<button className="record-button" title="Record the rendered view from the current frame" onClick={startRecording} disabled={!sim}><Circle size={13}/> RECORD</button>}{recording&&<span className="recording-label">REC</span>}</div><div className="speed-control"><span>PLAYBACK</span><select value={speed} onChange={e=>setSpeed(Number(e.target.value))}><option value={1}>1×</option><option value={2}>2×</option><option value={5}>5×</option><option value={10}>10×</option><option value={25}>25×</option></select></div><div className="frame-info">{sim?`${sim.trajectory.particleCount} bodies · TRJX v${sim.trajectory.version} · ${sim.trajectory.float64?"float64":"float32"} · Δt ${sim.trajectory.dt}s`:"Waiting for trajectory"}</div></div>
     </div>
    </section>
   </div>

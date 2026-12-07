@@ -36,7 +36,11 @@ export type Meta = {
   coordinate_frame?: string;
   position_unit?: string;
   particles?: Array<{ index: number; id?: string; type?: string; type_id?: number }>;
+  /** Optional simulation epoch for IAU body rotation, ISO-8601 UTC. */
+  start_time_utc?: string | null;
 };
+
+export type FrameArray = Float32Array | Float64Array;
 
 export type Trajectory = {
   frameCount: number;
@@ -45,12 +49,14 @@ export type Trajectory = {
   hasVelocities: boolean;
   hasMasses: boolean;
   sourceBytesPerFrame: number;
+  version: number;
+  float64: boolean;
   /** Returns a view into a cached chunk. Treat it as read-only. */
-  frame: (index: number) => Promise<Float32Array>;
+  frame: (index: number) => Promise<FrameArray>;
   /** Extracts one particle's XYZ samples without materialising all particles in the requested interval. */
-  particleRange: (start: number, end: number, particleIndex: number, referenceIndex?: number) => Promise<Float32Array>;
+  particleRange: (start: number, end: number, particleIndex: number, referenceIndex?: number) => Promise<FrameArray>;
   /** Compatibility helper. Large requests are rejected to protect browser memory. */
-  range: (start: number, end: number) => Promise<Float32Array>;
+  range: (start: number, end: number) => Promise<FrameArray>;
   dispose: () => void;
 };
 
