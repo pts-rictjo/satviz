@@ -1,0 +1,9 @@
+Planetary texture maps are from Solar System Scope (INOVE), based on NASA imagery and elevation data.
+Source: https://www.solarsystemscope.com/textures/
+License: Creative Commons Attribution 4.0 International (CC BY 4.0).
+
+The viewer attempts to load maps from this directory first. If they are not present,
+it falls back to the Solar System Scope texture CDN (internet connection required).
+Run scripts/download-textures.sh to download the maps locally.
+The source page notes that some maps include filled gaps and enhanced colours and
+should not be used for scientific analysis.
