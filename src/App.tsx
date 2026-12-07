@@ -1,9 +1,11 @@
 import {useEffect,useMemo,useRef,useState} from "react";
-import {Activity,Atom,ChevronRight,ChevronLeft,FileUp,Pause,Play,Search,SkipBack,SkipForward,Orbit,Info,AlertCircle,ZoomIn,ZoomOut,RotateCcw,Circle,Square,Video} from "lucide-react";
+import {Activity,Atom,ChevronRight,ChevronLeft,FileUp,Pause,Play,Search,SkipBack,SkipForward,Orbit,Info,AlertCircle,ZoomIn,ZoomOut,RotateCcw,Circle,Square} from "lucide-react";
 import Scene,{type CameraActions, type RecordingActions} from "./components/Scene";
 import {loadSimulation} from "./lib/loadSimulation";
 import {useStore, SCALE_PRESETS, type ScalePresetId} from "./store";
 import type {Particle} from "./types";
+
+const EMPTY_PARTICLES: Particle[] = [];
 
 // Slider position is linear, but the displayed body-size multiplier is logarithmic.
 const BODY_SCALE_MIN = 0.01;
@@ -24,7 +26,7 @@ export default function App(){
  const [sourceMode,setSourceMode]=useState<"browser"|"server">("browser"),[serverRuns,setServerRuns]=useState<Array<{name:string;meta:string;ledger:string}>>([]),[serverRun,setServerRun]=useState("");
  const sim=useStore(s=>s.simulation),setSim=useStore(s=>s.setSimulation),starScale=useStore(s=>s.starScale),setStarScale=useStore(s=>s.setStarScale),planetScale=useStore(s=>s.planetScale),setPlanetScale=useStore(s=>s.setPlanetScale),moonScale=useStore(s=>s.moonScale),setMoonScale=useStore(s=>s.setMoonScale),satelliteScale=useStore(s=>s.satelliteScale),setSatelliteScale=useStore(s=>s.setSatelliteScale),activePreset=useStore(s=>s.activePreset),setActivePreset=useStore(s=>s.setActivePreset),resetActivePreset=useStore(s=>s.resetActivePreset),distanceScaleMode=useStore(s=>s.distanceScaleMode),setDistanceScaleMode=useStore(s=>s.setDistanceScaleMode),texturesEnabled=useStore(s=>s.texturesEnabled),setTexturesEnabled=useStore(s=>s.setTexturesEnabled),orientationEnabled=useStore(s=>s.orientationEnabled),setOrientationEnabled=useStore(s=>s.setOrientationEnabled),historyFrames=useStore(s=>s.historyFrames),setHistoryFrames=useStore(s=>s.setHistoryFrames),futureFrames=useStore(s=>s.futureFrames),setFutureFrames=useStore(s=>s.setFutureFrames),frame=useStore(s=>s.frame),setFrame=useStore(s=>s.setFrame),selected=useStore(s=>s.selected),select=useStore(s=>s.select),playing=useStore(s=>s.playing),setPlaying=useStore(s=>s.setPlaying),speed=useStore(s=>s.speed),setSpeed=useStore(s=>s.setSpeed);
  const inputTrj=useRef<HTMLInputElement>(null),inputMeta=useRef<HTMLInputElement>(null),inputLedger=useRef<HTMLInputElement>(null);
- const particles=sim?.ledger.particles??[];
+ const particles=sim?.ledger.particles??EMPTY_PARTICLES;
  const hasStar=particles.some(p=>p.type==="Star");
  const hierarchy=useMemo(()=>{
   const byIndex=new Map<number,Particle>();
@@ -50,10 +52,10 @@ export default function App(){
   return {rows,children,parents,byIndex};
  },[particles,sim]);
  const filtered=useMemo(()=>{
-  const needle=query.trim().toLowerCase();
-  if(!needle)return hierarchy.rows;
-  return particles.filter(p=>p.name.toLowerCase().includes(needle)||p.type.toLowerCase().includes(needle)).map(p=>({particle:p,depth:0}));
- },[particles,query,hierarchy.rows]);
+   const needle=query.trim().toLowerCase();
+   if(!needle)return hierarchy.rows;
+   return hierarchy.rows.filter(({particle:p})=>p.name.toLowerCase().includes(needle)||p.type.toLowerCase().includes(needle));
+ },[query,hierarchy.rows]);
  const current=selected===null?null:hierarchy.byIndex.get(selected)??null;
  const childCount=(idx:number)=>hierarchy.children.get(idx)?.length??0;
  const parentIndex=(idx:number)=>hierarchy.parents.get(idx);
