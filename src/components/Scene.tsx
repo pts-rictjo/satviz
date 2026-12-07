@@ -151,41 +151,79 @@ function fitScene(state: SceneApi, selected: number | null, heliocentricOverview
     bounds.expandByPoint(mesh.position.clone().addScalar(-visualRadius));
   };
 
-  if (heliocentricOverview) {
-    // Celestial bodies define the overview; distant debris outliers do not.
-    for (const mesh of state.bodyMeshes.values()) addBodyBounds(mesh);
-  } else {
-    let focusedSlots: Set<number> | null = null;
-    if (selected !== null) {
-      focusedSlots = new Set<number>();
-      const visited = new Set<number>();
-      const visit = (id: number) => {
-        if (visited.has(id)) return;
-        visited.add(id);
-        const slot = state.slotByIndex.get(id);
-        if (slot !== undefined) focusedSlots!.add(slot);
-        for (const child of state.children.get(id) ?? []) visit(child);
-      };
-      visit(selected);
-    }
+  // A selected object always takes precedence over the overview mode. In
+  // logarithmic mode the coordinates remain heliocentric, but the camera
+  // should still fit the selected object's hierarchy rather than the whole
+  // Solar System.
+  let focusedSlots: Set<number> | null = null;
+  if (selected !== null) {
+    focusedSlots = new Set<number>();
+    const visited = new Set<number>();
+    const visit = (id: number) => {
+      if (visited.has(id)) return;
+      visited.add(id);
+      const slot = state.slotByIndex.get(id);
+      if (slot !== undefined) focusedSlots!.add(slot);
+      for (const child of state.children.get(id) ?? []) visit(child);
+    };
+    visit(selected);
+  }
+
+  if (selected !== null || !heliocentricOverview) {
     for (let point = 0; point < state.pointSlots.length; point++) {
       const slot = state.pointSlots[point];
       if (focusedSlots && !focusedSlots.has(slot)) continue;
       const offset = point * 3;
-      bounds.expandByPoint(new THREE.Vector3(state.pointPositions[offset], state.pointPositions[offset + 1], state.pointPositions[offset + 2]));
+      bounds.expandByPoint(new THREE.Vector3(
+        state.pointPositions[offset],
+        state.pointPositions[offset + 1],
+        state.pointPositions[offset + 2],
+      ));
     }
     for (const [id, mesh] of state.bodyMeshes) {
       const slot = state.slotByIndex.get(id);
       if (focusedSlots && (slot === undefined || !focusedSlots.has(slot))) continue;
       addBodyBounds(mesh);
     }
+  } else {
+    // For an unselected logarithmic overview, celestial bodies define the
+    // extent; distant debris outliers should not dominate the camera fit.
+    for (const mesh of state.bodyMeshes.values()) addBodyBounds(mesh);
   }
 
   if (bounds.isEmpty()) bounds.setFromCenterAndSize(new THREE.Vector3(), new THREE.Vector3(2e6, 2e6, 2e6));
   const sphere = bounds.getBoundingSphere(new THREE.Sphere());
-  const distance = Math.max(1e6, sphere.radius * 2.7);
+
+  // Focus the selected body/particle itself. The hierarchy bounds determine
+  // the required distance, not the camera's aim point.
+  const target = sphere.center.clone();
+  if (selected !== null) {
+    const selectedMesh = state.bodyMeshes.get(selected);
+    if (selectedMesh) {
+      target.copy(selectedMesh.position);
+    } else {
+      const selectedSlot = state.slotByIndex.get(selected);
+      if (selectedSlot !== undefined) {
+        for (let point = 0; point < state.pointSlots.length; point++) {
+          if (state.pointSlots[point] !== selectedSlot) continue;
+          const offset = point * 3;
+          target.set(
+            state.pointPositions[offset],
+            state.pointPositions[offset + 1],
+            state.pointPositions[offset + 2],
+          );
+          break;
+        }
+      }
+    }
+  } else if (heliocentricOverview) {
+    target.set(0, 0, 0);
+  }
+
+  // Account for an off-centre selected object when fitting its descendants.
+  const extentFromTarget = sphere.radius + sphere.center.distanceTo(target);
+  const distance = Math.max(1e6, extentFromTarget * 2.7);
   const direction = new THREE.Vector3(0.8, 0.55, 1).normalize();
-  const target = heliocentricOverview ? new THREE.Vector3(0, 0, 0) : sphere.center;
   state.cameraGoal = target.clone().addScaledVector(direction, distance);
   state.homePosition = state.cameraGoal.clone();
   state.homeTarget = target.clone();
@@ -281,20 +319,44 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
     };
     api.current = state;
 
+    // There must be only one owner of camera motion at a time. Any direct
+    // user manipulation cancels pending automatic camera interpolation and
+    // also cancels a not-yet-completed fit waiting for asynchronous frame data.
+    const cancelAutomaticCameraMotion = () => {
+      const current = api.current;
+      if (!current) return;
+      current.cameraGoal = null;
+      current.targetGoal = null;
+      current.fit = false;
+    };
+    controls.addEventListener('start', cancelAutomaticCameraMotion);
+    renderer.domElement.addEventListener('pointerdown', cancelAutomaticCameraMotion);
+    renderer.domElement.addEventListener('wheel', cancelAutomaticCameraMotion, { passive: true });
+
     onCameraActions?.({
       zoomIn: () => {
         const current = api.current;
         if (!current) return;
+        // A manual zoom supersedes any in-progress automatic fit/focus.
+        current.cameraGoal = null;
+        current.targetGoal = null;
+        current.fit = false;
         const offset = current.camera.position.clone().sub(current.controls.target).multiplyScalar(0.78);
         if (offset.length() < Math.max(1, current.controls.minDistance || 1)) offset.setLength(Math.max(1, current.controls.minDistance || 1));
         current.camera.position.copy(current.controls.target).add(offset);
+        current.controls.update();
       },
       zoomOut: () => {
         const current = api.current;
         if (!current) return;
+        // A manual zoom supersedes any in-progress automatic fit/focus.
+        current.cameraGoal = null;
+        current.targetGoal = null;
+        current.fit = false;
         const offset = current.camera.position.clone().sub(current.controls.target).multiplyScalar(1.28);
         if (offset.length() > current.controls.maxDistance) offset.setLength(current.controls.maxDistance);
         current.camera.position.copy(current.controls.target).add(offset);
+        current.controls.update();
       },
       reset: () => {
         const current = api.current;
@@ -446,6 +508,9 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointerdown', cancelAutomaticCameraMotion);
+      renderer.domElement.removeEventListener('wheel', cancelAutomaticCameraMotion);
+      controls.removeEventListener('start', cancelAutomaticCameraMotion);
       controls.dispose();
       for (const mesh of state.bodyMeshes.values()) {
         mesh.geometry.dispose();
@@ -557,6 +622,7 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
         material.needsUpdate = true;
       } else {
         loadBodyTexture(key, (texture) => {
+          if (api.current !== state) return;
           texture.colorSpace = THREE.SRGBColorSpace;
           texture.anisotropy = Math.min(8, state.renderer.capabilities.getMaxAnisotropy());
           textureCache.set(key, texture);
@@ -651,11 +717,9 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
     }
     const points = state.pointObject.material as THREE.PointsMaterial;
     points.size = Math.max(0.5, Math.min(24, 4 * satelliteScale));
-    state.fit = true;
-    if (state.positionsReady) {
-      const hasStar = simulation?.ledger.particles.some((particle) => particle.type === 'Star') ?? false;
-      fitScene(state, selected, distanceScaleMode === 'logarithmic' && hasStar);
-    }
+    // Fit is consumed by the frame effect once new positions are available; calling
+    // fitScene here as well produces a second camera snap on slider changes.
+    if (state.positionsReady) state.fit = true;
   }, [simulation, starScale, planetScale, moonScale, satelliteScale]);
 
   useEffect(() => {
