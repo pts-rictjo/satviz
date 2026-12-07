@@ -16,7 +16,7 @@ The parser follows `satellitic.iotools.TrajectoryManager`:
 - TRJX v2 floating-point fields are `float32`.
 - TRJX v3 uses `float64` for positions, velocities and masses when `FLAG_FLOAT64` (bit 5) is set; otherwise it uses `float32`.
 
-`FLAG_DYN` is intentionally rejected. Fixed-topology trajectories are supported. The Web Worker reads frame chunks on demand and retains v3 float64 values as JavaScript `Float64Array` data on the CPU. Scene coordinates are transformed relative to a local origin before being uploaded into Three.js float32 GPU buffers. This is important: the renderer uses float32 GPU attributes, but it does not first discard the precision of the original absolute coordinates.
+`FLAG_DYN` is intentionally rejected. Fixed-topology trajectories are supported. The Web Worker reads frame chunks on demand and retains v3 float64 values as JavaScript `Float64Array` data on the CPU (the worker posts raw `Float64Array` buffers when `FLAG_FLOAT64` is set; the main thread does not narrow them to float32 until the local-origin-subtracted positions are uploaded to the GPU). Scene coordinates are transformed relative to a local origin before being uploaded into Three.js float32 GPU buffers. This is important: the renderer uses float32 GPU attributes, but it does not first discard the precision of the original absolute coordinates.
 
 ## Run locally in browser mode
 
