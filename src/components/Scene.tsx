@@ -38,14 +38,33 @@ const textureLoader = new THREE.TextureLoader();
 textureLoader.setCrossOrigin('anonymous');
 const textureCache = new Map<string, THREE.Texture>();
 
+// Derive the names we match from the actual bundled texture filenames. The
+// suffixes identify map variants rather than different celestial bodies.
+const TEXTURE_NAME_KEYS = Object.entries(TEXTURE_FILES).map(([key, file]) => ({
+  key,
+  stem: file.toLowerCase()
+    .replace(/^2k_/, '')
+    .replace(/\\.(jpe?g|png|webp)$/i, '')
+    .replace(/_(daymap|surface)$/, ''),
+}));
+
+function normalizeBodyName(value: string): string {
+  return value.normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
 function textureKeyFor(particle: Particle): string | null {
-  const name = particle.name.trim().toLowerCase();
-  if (particle.type === 'Star') return name === 'sun' || name === 'sol' ? 'sun' : null;
-  if (particle.type === 'Moon') return name === 'moon' || name === 'luna' || name.includes('earth moon') ? 'moon' : null;
-  for (const key of ['mercury', 'venus', 'earth', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune']) {
-    if (name === key || name.startsWith(key + ' ')) return key;
-  }
-  return null;
+  const name = normalizeBodyName(particle.name);
+  if (particle.type === 'Star') return name.includes('sun') || name.includes('sol') ? 'sun' : null;
+  if (particle.type === 'Moon') return name.includes('moon') || name.includes('luna') ? 'moon' : null;
+  if (particle.type !== 'Planet') return null;
+
+  // Match the canonical texture filename stem anywhere in the topology name:
+  // e.g. "UranusSystem", "uranus_with_moons" and "Planet-Uranus-Group".
+  // Longest matches first keeps the rule deterministic if aliases are added.
+  const matches = TEXTURE_NAME_KEYS
+    .filter(({ key }) => !['sun', 'moon'].includes(key))
+    .sort((a, b) => b.stem.length - a.stem.length);
+  return matches.find(({ stem }) => name.includes(stem))?.key ?? null;
 }
 
 // IAU WGCCRE 2015 approximate pole and prime-meridian models.
@@ -107,6 +126,8 @@ type SceneApi = {
   homeTarget: THREE.Vector3 | null;
   cameraGoal: THREE.Vector3 | null;
   targetGoal: THREE.Vector3 | null;
+  followedSelection: number | null;
+  lastFollowPosition: THREE.Vector3 | null;
 };
 
 // Logarithmic display mapping: preserves direction and maps 1 AU to 1 AU.
@@ -239,6 +260,8 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
   const simulation = useStore((state) => state.simulation);
   const frame = useStore((state) => state.frame);
   const selected = useStore((state) => state.selected);
+  const selectedRef = useRef<number | null>(selected);
+  selectedRef.current = selected;
   const select = useStore((state) => state.select);
   const starScale = useStore((state) => state.starScale);
   const planetScale = useStore((state) => state.planetScale);
@@ -316,6 +339,8 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
       homeTarget: null,
       cameraGoal: null,
       targetGoal: null,
+      followedSelection: null,
+      lastFollowPosition: null,
     };
     api.current = state;
 
@@ -428,6 +453,28 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
     const animate = () => {
       animationFrame = requestAnimationFrame(animate);
       const current = api.current;
+      if (current) {
+        // Keep the camera's world-space offset, orbit target and any in-flight
+        // focus destination attached to a selected celestial body as it moves.
+        const followId = selectedRef.current;
+        const followedMesh = followId === null ? undefined : current.bodyMeshes.get(followId);
+        if (!followedMesh) {
+          current.followedSelection = null;
+          current.lastFollowPosition = null;
+        } else if (current.followedSelection !== followId || !current.lastFollowPosition) {
+          current.followedSelection = followId;
+          current.lastFollowPosition = followedMesh.position.clone();
+        } else {
+          const delta = followedMesh.position.clone().sub(current.lastFollowPosition);
+          if (delta.lengthSq() > 0) {
+            camera.position.add(delta);
+            controls.target.add(delta);
+            current.cameraGoal?.add(delta);
+            current.targetGoal?.add(delta);
+            current.lastFollowPosition.copy(followedMesh.position);
+          }
+        }
+      }
       if (current?.cameraGoal) {
         camera.position.lerp(current.cameraGoal, 0.09);
         if (camera.position.distanceTo(current.cameraGoal) < 1) current.cameraGoal = null;
@@ -700,6 +747,16 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
       }
       state.pointAttribute.needsUpdate = true;
       state.positionsReady = true;
+      if (state.fit && selected !== null) {
+        const selectedMesh = state.bodyMeshes.get(selected);
+        if (selectedMesh) {
+          // The fit destination below is calculated from this newly loaded
+          // position. Establish the follow baseline now so the next animation
+          // tick does not apply the same movement twice to the fit destination.
+          state.followedSelection = selected;
+          state.lastFollowPosition = selectedMesh.position.clone();
+        }
+      }
       if (state.fit) fitScene(state, selected, useLogDistance);
     }).catch((error: unknown) => {
       if (!cancelled) console.error('Frame load failed', error);
