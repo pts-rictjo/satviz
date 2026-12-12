@@ -38,6 +38,8 @@ export type Meta = {
   particles?: Array<{ index: number; id?: string; type?: string; type_id?: number }>;
   /** Optional simulation epoch for IAU body rotation, ISO-8601 UTC. */
   start_time_utc?: string | null;
+  /** Optional absolute simulation time for each frame, in seconds from frame zero. */
+  frame_times_seconds?: number[];
 };
 
 export type FrameArray = Float32Array | Float64Array;
@@ -46,6 +48,10 @@ export type Trajectory = {
   frameCount: number;
   particleCount: number;
   dt: number;
+  /** Authoritative per-frame times; falls back to index * dt when absent. */
+  frameTimesSeconds: Float64Array;
+  timeAt: (frame: number) => number;
+  frameAtTime: (timeSeconds: number) => number;
   hasVelocities: boolean;
   hasMasses: boolean;
   sourceBytesPerFrame: number;

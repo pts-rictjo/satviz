@@ -70,13 +70,30 @@ export default function App(){
    else {if(!serverRun)throw new Error("Välj en simulering från servern.");const run=serverRuns.find(x=>x.name===serverRun);if(!run)throw new Error("Simuleringen finns inte i serverlistan.");const [mb,lb]=await Promise.all([fetch(`/api/files/${encodeURIComponent(run.meta)}`),fetch(`/api/files/${encodeURIComponent(run.ledger)}`)]);if(!mb.ok||!lb.ok)throw new Error("Kunde inte läsa metadata och ledger från servern.");const [metaBlob,ledgerBlob]=await Promise.all([mb.blob(),lb.blob()]);setSim(await loadSimulation(`/api/files/${encodeURIComponent(run.name)}`,new File([metaBlob],run.meta),new File([ledgerBlob],run.ledger)));}
  }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}}
 
- useEffect(()=>{if(!playing||!sim)return;const id=window.setInterval(()=>{const f=useStore.getState().frame;if(f>=sim.trajectory.frameCount-1){setPlaying(false);return;}setFrame(Math.min(sim.trajectory.frameCount-1,f+Math.max(1,Math.round(speed))));},80);return()=>clearInterval(id);},[playing,sim,speed,setFrame,setPlaying]);
+ const playbackClock = useRef<{ last: number; simulationTime: number } | null>(null);
+ useEffect(()=>{
+  if(!playing||!sim){playbackClock.current=null;return;}
+  playbackClock.current={last:0,simulationTime:sim.trajectory.timeAt(useStore.getState().frame)};
+  let raf=0;
+  const tick=(now:number)=>{
+   const clock=playbackClock.current;if(!clock)return;
+   if(clock.last===0)clock.last=now;
+   const elapsed=Math.min(0.1,Math.max(0,(now-clock.last)/1000));clock.last=now;
+   clock.simulationTime+=elapsed*(sim.trajectory.dt/0.08)*speed;
+   const endTime=sim.trajectory.timeAt(sim.trajectory.frameCount-1);
+   if(clock.simulationTime>=endTime){setFrame(sim.trajectory.frameCount-1);setPlaying(false);playbackClock.current=null;return;}
+   setFrame(sim.trajectory.frameAtTime(clock.simulationTime));
+   raf=requestAnimationFrame(tick);
+  };
+  raf=requestAnimationFrame(tick);
+  return()=>{cancelAnimationFrame(raf);playbackClock.current=null;};
+ },[playing,sim,speed,setFrame,setPlaying]);
  useEffect(()=>{if(recording&&sim&&frame>=sim.trajectory.frameCount-1){recordingActions?.stop();setRecording(false);setPlaying(false);}},[recording,sim,frame,recordingActions,setPlaying]);
  const startRecording=()=>{if(!sim||recording)return;const started=recordingActions?.start()??false;if(started){setRecording(true);setPlaying(true);}else setError("Video recording is not supported by this browser or graphics context.");};
  const stopRecording=()=>{recordingActions?.stop();setRecording(false);setPlaying(false);};
  const choose=(p:Particle)=>select(p.index);
  return <main className="app-shell">
-  <header className="topbar"><div className="brand"><div className="brand-mark"><Atom size={21}/></div><div><strong>SATELLITIC</strong><span>TRAJECTORY EXPLORER</span></div></div><div className="top-status"><span className="status-dot"/>{sim?"SIMULATION LOADED":"AWAITING DATA"}<span className="version">v0.4.0 · MAIN SIMULATOR</span></div></header>
+  <header className="topbar"><div className="brand"><div className="brand-mark"><Atom size={21}/></div><div><strong>SATELLITIC</strong><span>TRAJECTORY EXPLORER</span></div></div><div className="top-status"><span className="status-dot"/>{sim?"SIMULATION LOADED":"AWAITING DATA"}<span className="version">v0.5.0 · MAIN SIMULATOR</span></div></header>
   <div className="workspace">
    <aside className="sidebar">
     <section className="panel-section"><div className="section-title"><span>DATA SOURCE</span><span className="step-tag">01 / LOAD</span></div>
@@ -136,9 +153,9 @@ export default function App(){
      </div>
     </div>
     <div className="scene-legend"><span><i className="legend-star"/> STAR</span><span><i className="legend-planet"/> PLANET</span><span><i className="legend-moon"/> MOON</span><span><i className="legend-sat"/> SATELLITE</span></div>
-    <div className="timeline"><div className="timeline-top"><div className="time-label"><Activity size={15}/> TEMPORAL CONTROL <span>{sim?`FRAME ${String(frame+1).padStart(5,"0")} / ${sim.trajectory.frameCount}`:"NO DATA"}</span></div><div className="time-value">{sim?`${(frame*sim.trajectory.dt).toExponential(3)} s`:"— s"}</div></div>
-     <input className="range" type="range" min={0} max={Math.max(1,(sim?.trajectory.frameCount??1)-1)} value={frame} disabled={!sim||recording} onChange={e=>setFrame(Number(e.target.value))}/>
-     <div className="timeline-controls"><div className="transport"><button title="First frame" onClick={()=>setFrame(0)} disabled={!sim||recording}><SkipBack size={16}/></button><button className="play-button" title="Play/pause" onClick={()=>setPlaying(!playing)} disabled={!sim||recording}>{playing?<Pause size={17}/>:<Play size={17}/>}</button><button title="Next frame" onClick={()=>setFrame(Math.min((sim?.trajectory.frameCount??1)-1,frame+1))} disabled={!sim||recording}><SkipForward size={16}/></button></div><div className="record-controls">{recording?<button className="record-button recording" title="Stop recording and save WebM" onClick={stopRecording}><Square size={13}/> STOP</button>:<button className="record-button" title="Record the rendered view from the current frame" onClick={startRecording} disabled={!sim}><Circle size={13}/> RECORD</button>}{recording&&<span className="recording-label">REC</span>}</div><div className="speed-control"><span>PLAYBACK</span><select value={speed} onChange={e=>setSpeed(Number(e.target.value))}><option value={1}>1×</option><option value={2}>2×</option><option value={5}>5×</option><option value={10}>10×</option><option value={25}>25×</option></select></div><div className="frame-info">{sim?`${sim.trajectory.particleCount} bodies · TRJX v${sim.trajectory.version} · ${sim.trajectory.float64?"float64":"float32"} · Δt ${sim.trajectory.dt}s`:"Waiting for trajectory"}</div></div>
+    <div className="timeline"><div className="timeline-top"><div className="time-label"><Activity size={15}/> TEMPORAL CONTROL <span>{sim?`FRAME ${String(Math.floor(frame)+1).padStart(5,"0")} / ${sim.trajectory.frameCount}`:"NO DATA"}</span></div><div className="time-value">{sim?`${sim.trajectory.timeAt(frame).toExponential(3)} s`:"— s"}</div></div>
+     <input className="range" type="range" min={0} max={Math.max(1,(sim?.trajectory.frameCount??1)-1)} value={frame} step="any" disabled={!sim||recording} onChange={e=>setFrame(Number(e.target.value))}/>
+     <div className="timeline-controls"><div className="transport"><button title="First frame" onClick={()=>setFrame(0)} disabled={!sim||recording}><SkipBack size={16}/></button><button className="play-button" title="Play/pause" onClick={()=>setPlaying(!playing)} disabled={!sim||recording}>{playing?<Pause size={17}/>:<Play size={17}/>}</button><button title="Next frame" onClick={()=>setFrame(Math.min((sim?.trajectory.frameCount??1)-1,frame+1))} disabled={!sim||recording}><SkipForward size={16}/></button></div><div className="record-controls">{recording?<button className="record-button recording" title="Stop recording and save WebM" onClick={stopRecording}><Square size={13}/> STOP</button>:<button className="record-button" title="Record the rendered view from the current frame" onClick={startRecording} disabled={!sim}><Circle size={13}/> RECORD</button>}{recording&&<span className="recording-label">REC</span>}</div><div className="speed-control"><span>PLAYBACK</span><select value={speed} onChange={e=>setSpeed(Number(e.target.value))}><option value={1}>1×</option><option value={2}>2×</option><option value={5}>5×</option><option value={10}>10×</option><option value={25}>25×</option></select></div><div className="frame-info">{sim?`${sim.trajectory.particleCount} bodies · TRJX v${sim.trajectory.version} · ${sim.trajectory.float64?"float64":"float32"} · Δt ${sim.trajectory.dt}s${sim.meta.frame_times_seconds ? " · VARIABLE DT" : " · CONSTANT DT"}`:"Waiting for trajectory"}</div></div>
     </div>
    </section>
   </div>
