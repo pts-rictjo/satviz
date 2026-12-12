@@ -3,6 +3,8 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useStore } from '../store';
 import type { Particle, Simulation } from '../types';
+import { BODY_TEXTURE_FILES, textureKeyFor } from '../lib/textures';
+import { interpolateLocalOrbits } from '../lib/orbitInterpolation';
 
 export type CameraActions = { zoomIn: () => void; zoomOut: () => void; reset: () => void };
 export type RecordingActions = { start: () => boolean; stop: () => void };
@@ -19,17 +21,11 @@ const bodyTypes = new Set(['Star', 'Planet', 'Moon']);
 const colorFor = (type: string) => new THREE.Color(colors[type] ?? colors.Other);
 
 const TEXTURE_REMOTE_BASE = 'https://phet.solarsystemscope.com/textures/download/';
-const TEXTURE_FILES: Record<string, string> = {
-  mercury: '2k_mercury.jpg', venus: '2k_venus_surface.jpg', earth: '2k_earth_daymap.jpg',
-  mars: '2k_mars.jpg', jupiter: '2k_jupiter.jpg', saturn: '2k_saturn.jpg',
-  uranus: '2k_uranus.jpg', neptune: '2k_neptune.jpg', moon: '2k_moon.jpg', sun: '2k_sun.jpg',
-};
+const TEXTURE_FILES = BODY_TEXTURE_FILES;
 const TEXTURE_URLS = Object.fromEntries(Object.entries(TEXTURE_FILES).map(([key, file]) => [key, `/textures/${file}`])) as Record<string, string>;
 const TEXTURE_REMOTE_URLS = Object.fromEntries(Object.entries(TEXTURE_FILES).map(([key, file]) => [key, TEXTURE_REMOTE_BASE + file])) as Record<string, string>;
 
 function loadBodyTexture(key: string, onLoad: (texture: THREE.Texture) => void, onError: (error: unknown) => void): void {
-  // Prefer locally bundled assets. If they are absent, fall back to the openly
-  // licensed Solar System Scope CDN maps.
   textureLoader.load(TEXTURE_URLS[key], onLoad, undefined, () => {
     textureLoader.load(TEXTURE_REMOTE_URLS[key], onLoad, undefined, onError);
   });
@@ -37,34 +33,18 @@ function loadBodyTexture(key: string, onLoad: (texture: THREE.Texture) => void, 
 const textureLoader = new THREE.TextureLoader();
 textureLoader.setCrossOrigin('anonymous');
 const textureCache = new Map<string, THREE.Texture>();
+const textureLoads = new Map<string, Promise<THREE.Texture>>();
 
-// Derive the names we match from the actual bundled texture filenames. The
-// suffixes identify map variants rather than different celestial bodies.
-const TEXTURE_NAME_KEYS = Object.entries(TEXTURE_FILES).map(([key, file]) => ({
-  key,
-  stem: file.toLowerCase()
-    .replace(/^2k_/, '')
-    .replace(/\\.(jpe?g|png|webp)$/i, '')
-    .replace(/_(daymap|surface)$/, ''),
-}));
-
-function normalizeBodyName(value: string): string {
-  return value.normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-function textureKeyFor(particle: Particle): string | null {
-  const name = normalizeBodyName(particle.name);
-  if (particle.type === 'Star') return name.includes('sun') || name.includes('sol') ? 'sun' : null;
-  if (particle.type === 'Moon') return name.includes('moon') || name.includes('luna') ? 'moon' : null;
-  if (particle.type !== 'Planet') return null;
-
-  // Match the canonical texture filename stem anywhere in the topology name:
-  // e.g. "UranusSystem", "uranus_with_moons" and "Planet-Uranus-Group".
-  // Longest matches first keeps the rule deterministic if aliases are added.
-  const matches = TEXTURE_NAME_KEYS
-    .filter(({ key }) => !['sun', 'moon'].includes(key))
-    .sort((a, b) => b.stem.length - a.stem.length);
-  return matches.find(({ stem }) => name.includes(stem))?.key ?? null;
+function getBodyTexture(key: string): Promise<THREE.Texture> {
+  const cached = textureCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  const existing = textureLoads.get(key);
+  if (existing) return existing;
+  const loading = new Promise<THREE.Texture>((resolve, reject) => loadBodyTexture(key, resolve, reject))
+    .then((texture) => { textureCache.set(key, texture); return texture; })
+    .finally(() => textureLoads.delete(key));
+  textureLoads.set(key, loading);
+  return loading;
 }
 
 // IAU WGCCRE 2015 approximate pole and prime-meridian models.
@@ -121,6 +101,7 @@ type SceneApi = {
   parents: Map<number, number>;
   children: Map<number, number[]>;
   fit: boolean;
+  fitKey: string | null;
   positionsReady: boolean;
   homePosition: THREE.Vector3 | null;
   homeTarget: THREE.Vector3 | null;
@@ -260,8 +241,6 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
   const simulation = useStore((state) => state.simulation);
   const frame = useStore((state) => state.frame);
   const selected = useStore((state) => state.selected);
-  const selectedRef = useRef<number | null>(selected);
-  selectedRef.current = selected;
   const select = useStore((state) => state.select);
   const starScale = useStore((state) => state.starScale);
   const planetScale = useStore((state) => state.planetScale);
@@ -334,6 +313,7 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
       parents: new Map(),
       children: new Map(),
       fit: true,
+      fitKey: null,
       positionsReady: false,
       homePosition: null,
       homeTarget: null,
@@ -450,38 +430,19 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
     resizeObserver.observe(host.current);
 
     let animationFrame = 0;
-    const animate = () => {
+    let previousRenderTime = 0;
+    const animate = (now = performance.now()) => {
       animationFrame = requestAnimationFrame(animate);
+      const deltaSeconds = previousRenderTime ? Math.min(0.1, Math.max(0, (now - previousRenderTime) / 1000)) : 1 / 60;
+      previousRenderTime = now;
       const current = api.current;
-      if (current) {
-        // Keep the camera's world-space offset, orbit target and any in-flight
-        // focus destination attached to a selected celestial body as it moves.
-        const followId = selectedRef.current;
-        const followedMesh = followId === null ? undefined : current.bodyMeshes.get(followId);
-        if (!followedMesh) {
-          current.followedSelection = null;
-          current.lastFollowPosition = null;
-        } else if (current.followedSelection !== followId || !current.lastFollowPosition) {
-          current.followedSelection = followId;
-          current.lastFollowPosition = followedMesh.position.clone();
-        } else {
-          const delta = followedMesh.position.clone().sub(current.lastFollowPosition);
-          if (delta.lengthSq() > 0) {
-            camera.position.add(delta);
-            controls.target.add(delta);
-            current.cameraGoal?.add(delta);
-            current.targetGoal?.add(delta);
-            current.lastFollowPosition.copy(followedMesh.position);
-          }
-        }
-      }
       if (current?.cameraGoal) {
-        camera.position.lerp(current.cameraGoal, 0.09);
-        if (camera.position.distanceTo(current.cameraGoal) < 1) current.cameraGoal = null;
+        camera.position.lerp(current.cameraGoal, 1 - Math.exp(-5.7 * deltaSeconds));
+        if (camera.position.distanceTo(current.cameraGoal) < Math.max(1e-6, camera.position.length() * 1e-9)) current.cameraGoal = null;
       }
       if (current?.targetGoal) {
-        controls.target.lerp(current.targetGoal, 0.12);
-        if (controls.target.distanceTo(current.targetGoal) < 1) current.targetGoal = null;
+        controls.target.lerp(current.targetGoal, 1 - Math.exp(-7.5 * deltaSeconds));
+        if (controls.target.distanceTo(current.targetGoal) < Math.max(1e-6, controls.target.length() * 1e-9)) current.targetGoal = null;
       }
       controls.update();
 
@@ -662,37 +623,45 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
         material.needsUpdate = true;
         continue;
       }
-      const cached = textureCache.get(key);
-      if (cached) {
-        material.map = cached;
-        material.color.setHex(0xffffff);
-        material.needsUpdate = true;
-      } else {
-        loadBodyTexture(key, (texture) => {
-          if (api.current !== state) return;
-          texture.colorSpace = THREE.SRGBColorSpace;
-          texture.anisotropy = Math.min(8, state.renderer.capabilities.getMaxAnisotropy());
-          textureCache.set(key, texture);
-          const liveMesh = state.bodyMeshes.get(id);
-          if (liveMesh && useStore.getState().texturesEnabled) {
-            const liveMaterial = liveMesh.material as THREE.MeshStandardMaterial;
-            liveMaterial.map = texture;
-            liveMaterial.color.setHex(0xffffff);
-            liveMaterial.needsUpdate = true;
-          }
-        }, (error) => {
-          console.warn(`Texture unavailable for ${key}; retaining procedural body material.`, error);
-        });
-      }
+      void getBodyTexture(key).then((texture) => {
+        if (api.current !== state || !useStore.getState().texturesEnabled) return;
+        texture.colorSpace = THREE.SRGBColorSpace;
+        texture.anisotropy = Math.min(8, state.renderer.capabilities.getMaxAnisotropy());
+        const liveMesh = state.bodyMeshes.get(id);
+        if (liveMesh) {
+          const liveMaterial = liveMesh.material as THREE.MeshStandardMaterial;
+          liveMaterial.map = texture;
+          liveMaterial.color.setHex(0xffffff);
+          liveMaterial.needsUpdate = true;
+        }
+      }).catch((error) => console.warn(`Texture unavailable for ${key}; retaining procedural body material.`, error));
     }
   }, [simulation, texturesEnabled]);
 
   useEffect(() => {
     const state = api.current;
     if (!state || !simulation) return;
+    const fitKey = `${selected === null ? 'overview' : selected}:${distanceScaleMode}`;
+    if (state.fitKey !== fitKey) {
+      state.fit = true;
+      state.fitKey = fitKey;
+    }
     let cancelled = false;
-    simulation.trajectory.frame(frame).then((data) => {
+    const lowerFrame = Math.max(0, Math.min(simulation.trajectory.frameCount - 1, Math.floor(frame)));
+    const upperFrame = Math.min(simulation.trajectory.frameCount - 1, lowerFrame + 1);
+    const fraction = Math.max(0, Math.min(1, frame - lowerFrame));
+    Promise.all([simulation.trajectory.frame(lowerFrame), upperFrame === lowerFrame ? Promise.resolve(null) : simulation.trajectory.frame(upperFrame)]).then(([lowerData, upperData]) => {
       if (cancelled || api.current !== state) return;
+      const data = upperData && fraction > 0
+        ? (simulation.trajectory.float64 ? new Float64Array(lowerData.length) : new Float32Array(lowerData.length))
+        : lowerData;
+      if (upperData && fraction > 0) {
+        for (let i = 0; i < data.length; i++) data[i] = lowerData[i] + (upperData[i] - lowerData[i]) * fraction;
+        // Cartesian interpolation cuts across curved local orbits and makes
+        // satellite radii shrink at intermediate frames. Preserve each local
+        // orbital radius while interpolating its direction around its parent.
+        interpolateLocalOrbits(lowerData, upperData, data, simulation.ledger.particles, state.slotByIndex, state.parents, fraction);
+      }
       const selectedSlot = selected === null ? undefined : state.slotByIndex.get(selected);
       const sunParticle = simulation.ledger.particles.find((particle) => particle.type === 'Star');
       const sunSlot = sunParticle ? state.slotByIndex.get(sunParticle.index) : undefined;
@@ -717,19 +686,78 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
         return logDistanceVector(x - sunX, y - sunY, z - sunZ, au, mappedScratch);
       };
 
-      for (const [id, mesh] of state.bodyMeshes) {
+      const nextBodyPositions = new Map<number, THREE.Vector3>();
+      const rawBodyPositions = new Map<number, THREE.Vector3>();
+      for (const [id] of state.bodyMeshes) {
         const slot = state.slotByIndex.get(id);
         if (slot === undefined) continue;
         const offset = slot * 3;
-        const mapped = mapPosition(data[offset], data[offset + 1], data[offset + 2]);
-        mesh.position.copy(mapped);
+        rawBodyPositions.set(id, new THREE.Vector3(data[offset], data[offset + 1], data[offset + 2]));
+        nextBodyPositions.set(id, mapPosition(data[offset], data[offset + 1], data[offset + 2]).clone());
+      }
+
+      // The heliocentric logarithmic projection is intentionally applied to
+      // planets, but not to local satellite orbits. Applying the nonlinear
+      // radial map to a satellite's absolute position changes its offset from
+      // its parent as the satellite moves around that parent (visible as radial
+      // pulsation). Reconstruct local children as mapped-parent + raw offset.
+      const nearestLocalParent = (particleIndex: number): number | undefined => {
+        const visited = new Set<number>([particleIndex]);
+        let parentIndex = state.parents.get(particleIndex)
+          ?? simulation.ledger.particles[state.slotByIndex.get(particleIndex) ?? -1]?.parent_index
+          ?? undefined;
+        while (parentIndex !== undefined && parentIndex !== null && !visited.has(parentIndex)) {
+          visited.add(parentIndex);
+          const parentSlot = state.slotByIndex.get(parentIndex);
+          if (parentSlot === undefined) return undefined;
+          const parentParticle = simulation.ledger.particles[parentSlot];
+          if (parentParticle.type === 'Planet' || parentParticle.type === 'Moon') return parentIndex;
+          parentIndex = state.parents.get(parentIndex) ?? parentParticle.parent_index ?? undefined;
+        }
+        return undefined;
+      };
+      for (const [id, mesh] of state.bodyMeshes) {
+        const slot = state.slotByIndex.get(id);
+        if (slot === undefined) continue;
+        const particle = simulation.ledger.particles[slot];
+        if (particle.type !== 'Moon') continue;
+        const parentId = nearestLocalParent(id);
+        const parentRaw = parentId === undefined ? undefined : rawBodyPositions.get(parentId);
+        const parentMapped = parentId === undefined ? undefined : nextBodyPositions.get(parentId);
+        const childRaw = rawBodyPositions.get(id);
+        if (parentRaw && parentMapped && childRaw) {
+          nextBodyPositions.set(id, parentMapped.clone().add(childRaw.clone().sub(parentRaw)));
+        }
+      }
+      // Follow is applied atomically with the frame update, never inferred from
+      // render-loop timing. This also handles frame skips and nonuniform dt.
+      const nextFollowPosition = selected === null ? undefined : nextBodyPositions.get(selected);
+      if (selected !== state.followedSelection) {
+        state.followedSelection = selected;
+        state.lastFollowPosition = nextFollowPosition?.clone() ?? null;
+        if (selected !== null) state.fit = true;
+      } else if (nextFollowPosition && state.lastFollowPosition) {
+        const delta = nextFollowPosition.clone().sub(state.lastFollowPosition);
+        if (delta.lengthSq() > 0) {
+          state.camera.position.add(delta);
+          state.controls.target.add(delta);
+          state.cameraGoal?.add(delta);
+          state.targetGoal?.add(delta);
+          state.homePosition?.add(delta);
+          state.homeTarget?.add(delta);
+        }
+        state.lastFollowPosition.copy(nextFollowPosition);
+      } else if (nextFollowPosition) state.lastFollowPosition = nextFollowPosition.clone();
+      for (const [id, mesh] of state.bodyMeshes) {
+        const position = nextBodyPositions.get(id);
+        if (position) mesh.position.copy(position);
       }
       if (sunSlot !== undefined) {
         const sunMesh = state.bodyMeshes.get(sunParticle!.index);
         if (sunMesh) state.sunLight.position.copy(sunMesh.position);
       }
       const epochDays = epochDaysFromJ2000(simulation.meta.start_time_utc);
-      const elapsedDays = frame * simulation.trajectory.dt / 86400;
+      const elapsedDays = simulation.trajectory.timeAt(frame) / 86400;
       for (const [id, mesh] of state.bodyMeshes) {
         const particle = simulation.ledger.particles[state.slotByIndex.get(id) ?? -1];
         const key = particle ? textureKeyFor(particle) : null;
@@ -740,23 +768,25 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
       for (let point = 0; point < state.pointSlots.length; point++) {
         const sourceOffset = state.pointSlots[point] * 3;
         const targetOffset = point * 3;
-        const mapped = mapPosition(data[sourceOffset], data[sourceOffset + 1], data[sourceOffset + 2]);
+        const particle = simulation.ledger.particles[state.pointSlots[point]];
+        let mapped = mapPosition(data[sourceOffset], data[sourceOffset + 1], data[sourceOffset + 2]);
+        const parentId = nearestLocalParent(particle.index);
+        const parentSlot = parentId === undefined ? undefined : state.slotByIndex.get(parentId);
+        const parentMapped = parentId === undefined ? undefined : nextBodyPositions.get(parentId);
+        if (parentSlot !== undefined && parentMapped) {
+          const parentOffset = parentSlot * 3;
+          mapped = mapped.copy(parentMapped).add(new THREE.Vector3(
+            data[sourceOffset] - data[parentOffset],
+            data[sourceOffset + 1] - data[parentOffset + 1],
+            data[sourceOffset + 2] - data[parentOffset + 2],
+          ));
+        }
         state.pointPositions[targetOffset] = mapped.x;
         state.pointPositions[targetOffset + 1] = mapped.y;
         state.pointPositions[targetOffset + 2] = mapped.z;
       }
       state.pointAttribute.needsUpdate = true;
       state.positionsReady = true;
-      if (state.fit && selected !== null) {
-        const selectedMesh = state.bodyMeshes.get(selected);
-        if (selectedMesh) {
-          // The fit destination below is calculated from this newly loaded
-          // position. Establish the follow baseline now so the next animation
-          // tick does not apply the same movement twice to the fit destination.
-          state.followedSelection = selected;
-          state.lastFollowPosition = selectedMesh.position.clone();
-        }
-      }
       if (state.fit) fitScene(state, selected, useLogDistance);
     }).catch((error: unknown) => {
       if (!cancelled) console.error('Frame load failed', error);
@@ -779,9 +809,6 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
     if (state.positionsReady) state.fit = true;
   }, [simulation, starScale, planetScale, moonScale, satelliteScale]);
 
-  useEffect(() => {
-    if (api.current) api.current.fit = true;
-  }, [selected, distanceScaleMode]);
 
   const orbitFrame = playing ? -1 : frame;
   useEffect(() => {
@@ -801,21 +828,34 @@ export default function Scene({ onCameraActions, onRecordingActions }: { onCamer
 
     // TRJX v2 is frame-major. Reading one particle's orbit still requires reading
     // the frame blocks, so bound the orbit window to ~48 MiB of source position data.
-    const desiredStart = Math.max(0, frame - history);
-    const desiredEnd = Math.min(simulation.trajectory.frameCount, frame + future + 1);
+    const orbitCenterFrame = Math.floor(frame);
+    const desiredStart = Math.max(0, orbitCenterFrame - history);
+    const desiredEnd = Math.min(simulation.trajectory.frameCount, orbitCenterFrame + future + 2);
     const desiredCount = Math.max(1, desiredEnd - desiredStart);
     const maxOrbitFrames = Math.max(1, Math.floor((128 * 1024 * 1024) / Math.max(1, simulation.trajectory.sourceBytesPerFrame)));
     const actualCount = Math.min(desiredCount, maxOrbitFrames);
     const historyShare = history + future > 0 ? history / (history + future) : 0.5;
-    let actualStart = Math.max(desiredStart, frame - Math.floor((actualCount - 1) * historyShare));
+    let actualStart = Math.max(desiredStart, orbitCenterFrame - Math.floor((actualCount - 1) * historyShare));
     let actualEnd = Math.min(desiredEnd, actualStart + actualCount);
     if (actualEnd - actualStart < actualCount) actualStart = Math.max(desiredStart, actualEnd - actualCount);
 
     let cancelled = false;
     simulation.trajectory.particleRange(actualStart, actualEnd, selectedSlot, referenceSlot).then((pathData) => {
       if (cancelled || api.current !== state) return;
-      return simulation.trajectory.frame(frame).then((currentData) => {
+      const currentLower = Math.floor(frame);
+      const currentUpper = Math.min(simulation.trajectory.frameCount - 1, currentLower + 1);
+      const currentFraction = Math.max(0, Math.min(1, frame - currentLower));
+      return Promise.all([
+        simulation.trajectory.frame(currentLower),
+        currentUpper === currentLower ? Promise.resolve(null) : simulation.trajectory.frame(currentUpper),
+      ]).then(([lower, upper]) => {
         if (cancelled) return;
+        const currentData = upper && currentFraction > 0
+          ? (simulation.trajectory.float64 ? new Float64Array(lower.length) : new Float32Array(lower.length))
+          : lower;
+        if (upper && currentFraction > 0) {
+          for (let i = 0; i < currentData.length; i++) currentData[i] = lower[i] + (upper[i] - lower[i]) * currentFraction;
+        }
         const hasReference = referenceSlot !== undefined;
         const components = hasReference ? 6 : 3;
         const selectedCurrentOffset = selectedSlot * 3;
