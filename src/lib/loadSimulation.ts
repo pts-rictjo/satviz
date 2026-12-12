@@ -1,4 +1,5 @@
 import type { FrameArray, Ledger, Meta, Simulation, Trajectory } from '../types';
+import { createFrameTimeAxis, frameIndexAtTime } from './frameTime';
 
 type WorkerReply =
   | { kind: 'chunk'; requestId: number; start: number; end: number; positions: ArrayBuffer; float64?: boolean }
@@ -16,6 +17,13 @@ export class ChunkedTrajectoryReader implements Trajectory {
   readonly frameCount: number;
   readonly particleCount: number;
   readonly dt: number;
+  readonly frameTimesSeconds: Float64Array;
+  timeAt(frame: number): number {
+    const f = Math.max(0, Math.min(this.frameCount - 1, frame));
+    const lo = Math.floor(f), hi = Math.min(this.frameCount - 1, lo + 1);
+    return this.frameTimesSeconds[lo] + (this.frameTimesSeconds[hi] - this.frameTimesSeconds[lo]) * (f - lo);
+  }
+  frameAtTime(timeSeconds: number): number { return frameIndexAtTime(this.frameTimesSeconds, timeSeconds); }
   readonly hasVelocities: boolean;
   readonly hasMasses: boolean;
   readonly sourceBytesPerFrame: number;
@@ -33,11 +41,12 @@ export class ChunkedTrajectoryReader implements Trajectory {
   private cacheBytes = 0;
   private disposed = false;
 
-  private constructor(worker: Worker, info: WorkerInfo) {
+  private constructor(worker: Worker, info: WorkerInfo, meta: Meta) {
     this.worker = worker;
     this.frameCount = info.nt;
     this.particleCount = info.n;
     this.dt = info.dt;
+    this.frameTimesSeconds = createFrameTimeAxis(meta, info.nt, info.dt);
     this.hasVelocities = info.hasVelocities;
     this.hasMasses = info.hasMasses;
     this.sourceBytesPerFrame = info.bytesPerFrame;
@@ -92,7 +101,7 @@ export class ChunkedTrajectoryReader implements Trajectory {
         };
         worker.postMessage({ kind: 'init', ...(typeof source === 'string' ? { url: source } : { file: source }), meta });
       });
-      return new ChunkedTrajectoryReader(worker, info);
+      return new ChunkedTrajectoryReader(worker, info, meta);
     } catch (error) {
       worker.terminate();
       throw error;
@@ -195,7 +204,7 @@ export async function loadSimulation(trj: File | string, metaFile: File, ledgerF
     trajectory.dispose();
     throw new Error('Ledger and trajectory particle counts differ');
   }
-  if (meta.dt_frame_seconds != null && Math.abs(meta.dt_frame_seconds - trajectory.dt) > Math.max(1e-12, trajectory.dt * 1e-9)) {
+  if (!meta.frame_times_seconds && meta.dt_frame_seconds != null && Math.abs(meta.dt_frame_seconds - trajectory.dt) > Math.max(1e-12, trajectory.dt * 1e-9)) {
     trajectory.dispose();
     throw new Error(`Metadata dt_frame_seconds (${meta.dt_frame_seconds}) does not match binary dt (${trajectory.dt})`);
   }
