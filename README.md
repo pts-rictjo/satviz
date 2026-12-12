@@ -84,3 +84,20 @@ The **RECORD** control captures the 3D canvas from the current frame at 30 fps w
 ## Coordinate note
 
 The main simulator documentation states that it subtracts the most massive particle's initial position and velocity from all particles once. It does not continuously recenter the system. The viewer preserves those stored coordinates. Camera scaling and visual radii are presentation-only. The logarithmic distance projection is also a visual transform and distorts orbital geometry.
+
+### Variable frame timing
+
+Metadata may include `frame_times_seconds`, an array containing one finite, strictly increasing simulation timestamp (seconds) for every trajectory frame. When present, these timestamps are authoritative for playback, interpolation and body rotation; the TRJX header `dt` remains the nominal interval and is not used to reconstruct frame times. Older metadata without this field remains supported and uses `frame_index * dt_frame_seconds`. Example:
+
+```json
+{
+  "format": "TRJX",
+  "format_version": 3,
+  "particle_count": 100,
+  "frame_count": 4,
+  "dt_frame_seconds": 10.0,
+  "frame_times_seconds": [0.0, 10.0, 25.0, 60.0]
+}
+```
+
+The playback multiplier preserves the previous nominal cadence: 1× advances one header-`dt` interval per 80 ms of wall-clock time. With variable timestamps, the actual elapsed simulation time between samples controls when each frame is crossed. Positions are linearly interpolated between adjacent samples using their actual timestamps. This is display interpolation, not a replacement for the simulator's numerical integration.
